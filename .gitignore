@@ -1,0 +1,38 @@
+# ── Geheimnisse – NIEMALS committen ──
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+keystore/
+keystores/
+secrets/
+
+# ── Foundry ──
+out/
+cache/
+# lokale Anvil-Deployments (Chain ID 31337)
+broadcast/*/31337/
+broadcast/**/dry-run/
+
+# ── Node (falls später Tools dazukommen) ──
+node_modules/
+
+# ── Python ──
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# ── Bot-Laufzeitdaten ──
+*.sqlite
+*.sqlite3
+*.db
+*.log
+logs/
+
+# ── Editor / OS ──
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,26 @@
+# Foundry-Konfiguration
+# Doku: https://book.getfoundry.sh/reference/config/
+
+[profile.default]
+src = "contracts"        # Solidity-Quellcode
+test = "tests"           # Foundry-Tests (*.t.sol)
+script = "scripts"       # Deployment-Skripte (*.s.sol)
+out = "out"              # Kompilierte Artefakte (ABI, Bytecode) – nicht committen
+cache_path = "cache"
+libs = ["lib"]           # Externe Bibliotheken (forge-std, später Aave-Interfaces)
+
+solc_version = "0.8.28"  # Feste Compiler-Version → reproduzierbare Builds
+evm_version = "cancun"   # Base unterstützt Cancun-Opcodes
+optimizer = true
+optimizer_runs = 200
+
+# Höhere Ausgabe-Stufe bei Tests: zeigt Traces bei Fehlschlägen
+verbosity = 2
+
+# RPC-Endpunkte: Werte kommen aus der .env (Foundry lädt sie automatisch).
+# Nutzung z. B.: forge test --fork-url base_sepolia
+[rpc_endpoints]
+base = "${BASE_RPC_URL}"                 # Mainnet, Chain ID 8453
+base_sepolia = "${BASE_SEPOLIA_RPC_URL}" # Testnet, Chain ID 84532
+
+# Verifizierung auf Basescan ergänzen wir später beim Deployment-Schritt.

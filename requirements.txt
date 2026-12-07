@@ -1,0 +1,7 @@
+# Off-Chain-Bot-Abhängigkeiten
+# Installation (im aktivierten venv): pip install -r requirements.txt
+# sqlite3 ist Teil der Python-Standardbibliothek – keine Installation nötig.
+
+web3>=7,<8            # Blockchain-Zugriff (RPC, Contracts, Transaktionen)
+python-dotenv>=1.0    # Lädt Variablen aus der .env
+requests>=2.31        # HTTP-Aufrufe (z. B. Preis-APIs)
