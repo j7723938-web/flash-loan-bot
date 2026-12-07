@@ -1,42 +1,64 @@
 # flash-loan-bot
 
-Flash-Loan-Arbitrage-Bot für die **Base L2** (Chain ID 8453, Testnet Base Sepolia 84532).
+Flash-Loan-Arbitrage zwischen **Uniswap V3** und **Aerodrome** auf **Base L2**
+(Chain ID 8453, Testnet Base Sepolia 84532).
 
-> ⚠️ Lern- und Experimentierprojekt. Entwicklung und Tests ausschließlich auf Base Sepolia
-> bzw. lokalen Forks. Keine echten Private Keys im Repository.
+> ⚠️ Lern- und Experimentierprojekt. Der Python-Bot handelt (noch) nicht, er beobachtet nur.
+> Keine echten Private Keys im Repository; Deployments nur auf Base Sepolia.
 
 ## Architektur
 
-1. **On-Chain (Solidity / Foundry):** Contract leiht per Aave V3 Flash Loan, führt Swaps auf
-   DEXes aus und zahlt den Kredit samt Gebühr in derselben Transaktion zurück.
-   Ist das nicht möglich, wird die gesamte Transaktion rückgängig gemacht.
-2. **Off-Chain (Python):** Beobachtet Preise, rechnet Profitabilität inkl. Gas und Gebühren
-   und löst die Transaktion aus.
+```
+ Python-Bot (off-chain)                        FlashLoanArbitrage (on-chain)
+ ───────────────────────                       ─────────────────────────────
+ PriceMonitor   slot0 / getAmountOut ──┐       requestFlashLoan()  [onlyOwner]
+ ProfitCalculator  Modell + Quotes     │         └─ Aave V3 flashLoanSimple
+ Database       SQLite + Logs          │              └─ executeOperation()
+ main.py        Polling-Loop ──────────┘                   1. Swap DEX A
+                (Trigger: kommt später)                    2. Swap DEX B zurück
+                                                           3. Profit ≥ minProfit? sonst revert
+                                                           4. Rückzahlung genehmigen, Profit → Owner
+```
 
 ## Struktur
 
 ```
-contracts/   Solidity-Contracts
-tests/       Foundry-Tests (*.t.sol)
-scripts/     Deployment-Skripte (*.s.sol)
-bot/         Python-Bot
-config/      Konfiguration (Token-/DEX-Adressen etc.)
-lib/         Solidity-Abhängigkeiten (via forge install, git submodules)
+contracts/src/          FlashLoanArbitrage.sol, SimpleStorage.sol
+contracts/src/interfaces/   IUniswapV3Router, IAerodromeRouter
+contracts/src/libraries/    ArbitrageLib (Approvals, Deadline, Profit), BaseAddresses
+contracts/test/         Unit-Tests (Mocks) + Mainnet-Fork-Test
+contracts/script/       Deploy.s.sol
+bot/                    Python: config, price_monitor, profit_calculator, database, main
+lib/                    forge-std, aave-v3-core, openzeppelin-contracts (git submodules)
 ```
 
-## Setup
+## Befehle
 
 ```bash
 # Solidity
-forge install foundry-rs/forge-std
 forge build
-forge test
+forge test -vvv
+BASE_FORK_URL=https://mainnet.base.org forge test --match-contract Fork -vvv   # echter Fork
 
-# Python (3.10+ empfohlen)
-python3 -m venv .venv
+# Deployment Base Sepolia (PRIVATE_KEY + BASE_SEPOLIA_RPC_URL in .env)
+forge script contracts/script/Deploy.s.sol --rpc-url base_sepolia             # Trockenlauf
+forge script contracts/script/Deploy.s.sol --rpc-url base_sepolia --broadcast # wirklich
+
+# Python-Bot
 source .venv/bin/activate
-pip install -r requirements.txt
-
-# Umgebungsvariablen
-cp .env.example .env   # dann Werte eintragen
+python bot/main.py --once     # ein Scan
+python bot/main.py            # Dauerschleife, Ctrl+C beendet sauber
+python bot/main.py --debug    # mit allen Einzelpreisen
 ```
+
+Daten landen in `data/bot.sqlite`, Logs in `logs/bot.log` (beides git-ignoriert).
+
+## Wichtige Erkenntnisse
+
+- **Aerodrome gibt es nicht auf Base Sepolia.** Die volle Arbitrage ist nur auf Mainnet
+  bzw. einem Mainnet-Fork testbar. Der Bot liest deshalb Mainnet-Preise (nur lesen = kostenlos).
+- **Aave verleiht auf Base kein DAI** → bei DAI-Paaren ist das andere Token das Flash-Loan-Asset.
+- **Aave-Gebühr:** 5 bps (0,05 %), wird zur Laufzeit on-chain gelesen.
+- **Gas:** Ein Round-Trip im Fork-Test verbraucht ~477 000 Gas.
+- **Spread ≠ Gewinn:** Viele Aerodrome-Pools sind klein. Der Bot prüft deshalb zusätzlich mit
+  echten DEX-Quotes, die den Preiseinfluss des eigenen Trades enthalten.
