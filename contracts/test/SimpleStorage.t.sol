@@ -4,7 +4,7 @@ pragma solidity ^0.8.24;
 // forge-std liefert die Test-Basisklasse und "Cheatcodes" (vm.*),
 // mit denen wir z. B. vorgeben können, eine andere Adresse zu sein.
 import {Test} from "forge-std/Test.sol";
-import {SimpleStorage} from "../contracts/SimpleStorage.sol";
+import {SimpleStorage} from "../src/SimpleStorage.sol";
 
 // Konvention: Testdateien heißen *.t.sol, Test-Contracts erben von Test.
 contract SimpleStorageTest is Test {
