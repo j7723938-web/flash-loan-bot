@@ -107,3 +107,69 @@ FLASH_LOAN_ARBITRAGE = [
     },
     _fn("owner", [], [("", "address")]),
 ]
+
+
+# ───────────── Erweiterung v2: weitere DEXes ─────────────
+
+ERC20 = [
+    _fn("balanceOf", [("account", "address")], [("", "uint256")]),
+    _fn("decimals", [], [("", "uint8")]),
+    _fn("symbol", [], [("", "string")]),
+]
+
+# Aerodrome Slipstream (Concentrated Liquidity): Pools nach tickSpacing
+SLIPSTREAM_FACTORY = [
+    _fn("getPool", [("tokenA", "address"), ("tokenB", "address"), ("tickSpacing", "int24")], [("", "address")]),
+]
+
+SLIPSTREAM_QUOTER = [{
+    "type": "function", "name": "quoteExactInputSingle", "stateMutability": "nonpayable",
+    "inputs": [{"name": "params", "type": "tuple", "components": [
+        {"name": "tokenIn", "type": "address"},
+        {"name": "tokenOut", "type": "address"},
+        {"name": "amountIn", "type": "uint256"},
+        {"name": "tickSpacing", "type": "int24"},
+        {"name": "sqrtPriceLimitX96", "type": "uint160"},
+    ]}],
+    "outputs": [
+        {"name": "amountOut", "type": "uint256"},
+        {"name": "sqrtPriceX96After", "type": "uint160"},
+        {"name": "initializedTicksCrossed", "type": "uint32"},
+        {"name": "gasEstimate", "type": "uint256"},
+    ],
+}]
+
+# Uniswap-V2-Forks (BaseSwap)
+UNISWAP_V2_FACTORY = [
+    _fn("getPair", [("tokenA", "address"), ("tokenB", "address")], [("pair", "address")]),
+]
+UNISWAP_V2_ROUTER = [
+    _fn("getAmountsOut", [("amountIn", "uint256"), ("path", "address[]")], [("amounts", "uint256[]")]),
+]
+
+# Curve: Stableswap nutzt int128-Indizes, Cryptoswap/NG uint256
+CURVE_POOL_INT128 = [
+    _fn("get_dy", [("i", "int128"), ("j", "int128"), ("dx", "uint256")], [("", "uint256")]),
+    _fn("fee", [], [("", "uint256")]),
+]
+CURVE_POOL_UINT256 = [
+    _fn("get_dy", [("i", "uint256"), ("j", "uint256"), ("dx", "uint256")], [("", "uint256")]),
+    _fn("fee", [], [("", "uint256")]),
+]
+
+# Maverick V2
+MAVERICK_FACTORY = [
+    _fn("lookup", [("tokenA", "address"), ("tokenB", "address"), ("startIndex", "uint256"),
+                   ("endIndex", "uint256")], [("pools", "address[]")]),
+]
+MAVERICK_POOL = [
+    _fn("tokenA", [], [("", "address")]),
+    _fn("tokenB", [], [("", "address")]),
+]
+MAVERICK_QUOTER = [
+    _fn("calculateSwap",
+        [("pool", "address"), ("amount", "uint128"), ("tokenAIn", "bool"), ("exactOutput", "bool"),
+         ("tickLimit", "int32")],
+        [("amountIn", "uint256"), ("amountOut", "uint256"), ("gasEstimate", "uint256")],
+        mutability="nonpayable"),
+]

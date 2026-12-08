@@ -28,10 +28,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from web3 import Web3  # noqa: E402
 
-from config import PAIRS, BotSettings  # noqa: E402
+from config import PAIRS, RPC_FALLBACKS, TOKENS, BotSettings  # noqa: E402
 from database import Database, setup_logging  # noqa: E402
+from dex_registry import DexRegistry  # noqa: E402
 from price_monitor import PriceMonitor  # noqa: E402
 from profit_calculator import ProfitCalculator  # noqa: E402
+from rpc import FailoverHTTPProvider  # noqa: E402
 
 log = logging.getLogger("bot")
 
@@ -61,15 +63,17 @@ class Stats:
 
 def connect(settings: BotSettings) -> Web3:
     net = settings.net
-    w3 = Web3(Web3.HTTPProvider(net.rpc_url, request_kwargs={"timeout": 15}))
-    # Nur Host zeigen – in der URL steckt bei Alchemy der API-Key!
-    host = net.rpc_url.split("/")[2] if "//" in net.rpc_url else "?"
-    if not w3.is_connected():
-        raise ConnectionError(f"Keine Verbindung zu {net.name} über {host}. RPC-URL in .env prüfen.")
-    chain_id = w3.eth.chain_id
+    urls = [net.rpc_url] + ([u for u in RPC_FALLBACKS if u != net.rpc_url] if settings.network == "mainnet" else [])
+    provider = FailoverHTTPProvider(urls)
+    w3 = Web3(provider)
+    try:
+        chain_id = w3.eth.chain_id
+    except Exception as exc:
+        raise ConnectionError(f"Keine Verbindung zu {net.name} (alle {len(urls)} RPCs gestört): {exc}") from exc
     if chain_id != net.chain_id:
         raise ConnectionError(f"Falsche Chain: erwartet {net.chain_id}, RPC liefert {chain_id}")
-    log.info("Verbunden mit %s (Chain %d) über %s – Block %d", net.name, chain_id, host, w3.eth.block_number)
+    log.info("Verbunden mit %s (Chain %d) über %s (+%d Ausweich-RPCs) – Block %d",
+             net.name, chain_id, provider.current_host, len(urls) - 1, w3.eth.block_number)
     if net.using_public_rpc:
         log.warning("Nutze öffentlichen RPC (rate-limitiert). Für Dauerbetrieb BASE_RPC_URL in .env setzen.")
     return w3
@@ -79,6 +83,7 @@ def scan_once(monitor: PriceMonitor, calc: ProfitCalculator, db: Database,
               settings: BotSettings, stats: Stats, stop: threading.Event) -> None:
     stats.scans += 1
     calc.begin_scan()
+    t0 = time.time()
 
     # Tägliches Gas-Budget – relevant, sobald echte Trades dazukommen
     spent = db.gas_spent_today()
@@ -88,13 +93,15 @@ def scan_once(monitor: PriceMonitor, calc: ProfitCalculator, db: Database,
                     spent, settings.daily_gas_limit_eth)
 
     opportunities = monitor.find_opportunities()
+    log.info("Scan #%d: %d liquide Pools verglichen in %.1fs, %d Routen mit Round-Trip > %.3f%%",
+             stats.scans, monitor.last_pool_count, time.time() - t0, len(opportunities), settings.min_spread_pct)
     if not opportunities:
         best, desc = monitor.best_spread_seen
-        log.info("Scan #%d: keine Opportunity > %.3f%% (bisher bester Spread %.4f%%)",
-                 stats.scans, settings.min_spread_pct, best)
+        log.info("   bisher beste Route: %.4f%% – %s", best, desc)
         return
 
-    for opp in opportunities:
+    # Nur die besten N genau durchrechnen (jede Rechnung kostet RPC-Aufrufe)
+    for opp in opportunities[: settings.max_opps_per_scan]:
         if stop.is_set():  # Ctrl+C während des Scans → nicht erst alle durchrechnen
             break
         stats.opportunities += 1
@@ -104,14 +111,14 @@ def scan_once(monitor: PriceMonitor, calc: ProfitCalculator, db: Database,
             profit = calc.calculate(opp)
         except Exception as exc:
             stats.errors += 1
-            log.warning("Profit-Rechnung für %s fehlgeschlagen: %s", opp.pair.name, exc)
+            log.warning("Profit-Rechnung für %s fehlgeschlagen: %s", opp.description, exc)
             continue
 
         db.log_opportunity(
             token_pair=opp.pair.name,
             route=profit.route,
-            dex_a_price=opp.uniswap.price,
-            dex_b_price=opp.aerodrome.price,
+            dex_a_price=opp.sell.rate_ab,
+            dex_b_price=1 / opp.buy.rate_ba,
             spread_pct=opp.spread_pct,
             estimated_profit=profit.net_profit_usd,
             quoted_profit=profit.quoted_net_profit_usd,
@@ -135,9 +142,10 @@ def main() -> int:
 
     settings = BotSettings()
     setup_logging(settings.log_file, logging.DEBUG if args.debug else logging.INFO)
-    log.info("Starte Bot | Netz=%s | Paare=%s | MIN_SPREAD=%.3f%% | MIN_PROFIT=%.2f$ | Volumen=%.0f$ | Intervall=%ss",
-             settings.network, ", ".join(p.name for p in PAIRS), settings.min_spread_pct,
-             settings.min_profit_usd, settings.trade_size_usd, settings.polling_interval)
+    log.info("Starte Bot | Netz=%s | %d Paare | MIN_SPREAD=%.3f%% | MIN_PROFIT=%.2f$ | Volumen=%.0f$ | "
+             "min. Pool-Liquidität=%.0f$ | Intervall=%ss",
+             settings.network, len(PAIRS), settings.min_spread_pct, settings.min_profit_usd,
+             settings.trade_size_usd, settings.min_pool_liquidity_usd, settings.polling_interval)
 
     # ── Graceful Shutdown ──
     # Ctrl+C sendet SIGINT. Statt den Bot mitten in einer DB-Schreiboperation abzuwürgen,
@@ -158,10 +166,20 @@ def main() -> int:
     monitor = None
     try:
         w3 = connect(settings)
-        monitor = PriceMonitor(w3, settings)
-        calc = ProfitCalculator(w3, monitor, settings)
+        if not settings.net.aerodrome_factory:
+            raise RuntimeError(f"Preis-Monitoring nur auf Base Mainnet (NETWORK=mainnet) – {settings.net.name} "
+                               "hat kaum DEX-Liquidität. Mainnet nur LESEN ist kostenlos und ungefährlich.")
+        registry = DexRegistry(w3, settings)
+        log.info("Aktive DEXes: %s – suche Pools (beim ersten Start über öffentlichen RPC ~2 min) …",
+                 ", ".join(registry.adapters))
+        t0 = time.time()
+        counts = registry.warm_up([(TOKENS[p.token_a], TOKENS[p.token_b]) for p in PAIRS])
+        log.info("Pools gefunden in %.0fs: %s", time.time() - t0,
+                 ", ".join(f"{dex}={n}" for dex, n in counts.items()))
+        monitor = PriceMonitor(registry, settings)
+        calc = ProfitCalculator(w3, registry, settings)
         log.info("Aave-Flash-Loan-Gebühr: %d bps | WETH ≈ %.2f $ | Gas-Schätzung: %s",
-                 calc.flash_premium_bps, monitor.usd_price("WETH"),
+                 calc.flash_premium_bps, registry.usd_price("WETH"),
                  "eth_estimateGas" if calc.arb else f"Standardwert {settings.default_gas_units} (kein ARB_CONTRACT_ADDRESS)")
 
         while not stop.is_set():

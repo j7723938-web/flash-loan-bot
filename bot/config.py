@@ -93,6 +93,15 @@ NETWORKS: Dict[str, NetworkConfig] = {
     ),
 }
 
+# Ausweich-RPCs (öffentlich, ohne Key; am 2026-12-08 auf Erreichbarkeit geprüft).
+# Werden der Reihe nach genutzt, wenn der Haupt-RPC drosselt (429) oder ausfällt.
+RPC_FALLBACKS: List[str] = [
+    u.strip() for u in os.getenv(
+        "BASE_RPC_FALLBACK_URLS",
+        "https://mainnet.base.org,https://base-rpc.publicnode.com,https://base.drpc.org",
+    ).split(",") if u.strip()
+]
+
 # Base-Systemcontract: berechnet die L1-Datengebühr (Base postet Transaktionen auf Ethereum)
 GAS_PRICE_ORACLE = cs("0x420000000000000000000000000000000000000F")
 
@@ -109,21 +118,33 @@ class Token:
 
 
 TOKENS: Dict[str, Token] = {
+    # Symbol: Token(Symbol, Adresse, Dezimalstellen, ist_stable, Testmenge für Preisabfragen)
+    # Alle Adressen, Symbole und Dezimalstellen on-chain geprüft.
     "WETH": Token("WETH", cs("0x4200000000000000000000000000000000000006"), 18, False, 0.01),
     "USDC": Token("USDC", cs("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"), 6, True, 10),
     "USDbC": Token("USDbC", cs("0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA"), 6, True, 10),
     "DAI": Token("DAI", cs("0x50c5725949A6F0c72E6C4a641F24049A917DB0Cb"), 18, True, 10),
     "cbETH": Token("cbETH", cs("0x2Ae3F1Ec7F1F5012CFEab0185bfc7aa3cf0DEc22"), 18, False, 0.01),
+    "axlUSDC": Token("axlUSDC", cs("0xEB466342C4d449BC9f53A865D5Cb90586f405215"), 6, True, 10),
+    "AERO": Token("AERO", cs("0x940181a94A35A4569E4529A3CDfB74e38FD98631"), 18, False, 10),
+    "DEGEN": Token("DEGEN", cs("0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed"), 18, False, 5_000),
+    "BRETT": Token("BRETT", cs("0x532f27101965dd16442E59d40670FaF5eBB142E4"), 18, False, 200),
+    "TOSHI": Token("TOSHI", cs("0xAC1Bd2486aAf3B5C0fc3Fd868558b082a531B2B4"), 18, False, 50_000),
 }
 
 # Welche Tokens Aave auf Base per Flash Loan verleiht (on-chain: pool.getReservesList()).
 # DAI ist NICHT dabei → bei DAI-Paaren muss token_a das andere Token sein.
 AAVE_FLASH_LOANABLE = {"WETH", "USDC", "USDbC", "cbETH"}
 
-# USD-Preis nicht-stabiler Tokens: über welchen Uniswap-Pool (Gegen-Token, Fee-Tier)
-USD_PRICE_ROUTES: Dict[str, Tuple[str, int]] = {
-    "WETH": ("USDC", 500),
-    "cbETH": ("WETH", 100),  # cbETH → WETH → USDC
+# USD-Preis nicht-stabiler Tokens: gegen welches Token (dessen USD-Preis bekannt ist)
+# gemessen wird. Der Preis ist der Median über alle liquiden Pools aller DEXes.
+USD_PRICE_REF: Dict[str, str] = {
+    "WETH": "USDC",
+    "cbETH": "WETH",
+    "AERO": "USDC",
+    "DEGEN": "WETH",
+    "BRETT": "WETH",
+    "TOSHI": "WETH",
 }
 
 
@@ -131,26 +152,37 @@ USD_PRICE_ROUTES: Dict[str, Tuple[str, int]] = {
 
 @dataclass(frozen=True)
 class PairConfig:
-    """token_a = das Token, das per Flash Loan geliehen wird."""
+    """token_a = das Token, das per Flash Loan geliehen wird (muss Aave-verleihbar sein).
+
+    Welche Pools es gibt, finden die DEX-Adapter selbst heraus.
+    """
 
     token_a: str
     token_b: str
-    uniswap_fees: Tuple[int, ...]  # zu vergleichende Uniswap-Fee-Tiers
-    aerodrome_stable: bool  # Aerodrome-Pool-Typ
 
     @property
     def name(self) -> str:
         return f"{self.token_a}/{self.token_b}"
 
 
-# Ausgewählt nach on-chain gemessener Liquidität (Pools mit nennenswerten Reserven)
 PAIRS: List[PairConfig] = [
-    PairConfig("WETH", "USDC", (500, 3000), aerodrome_stable=False),
-    PairConfig("WETH", "USDbC", (500,), aerodrome_stable=False),
-    PairConfig("USDC", "USDbC", (100,), aerodrome_stable=True),
-    PairConfig("USDC", "DAI", (100,), aerodrome_stable=True),
-    PairConfig("WETH", "cbETH", (100, 500), aerodrome_stable=False),
+    PairConfig("WETH", "USDC"),
+    PairConfig("WETH", "USDbC"),
+    PairConfig("WETH", "cbETH"),
+    PairConfig("WETH", "DAI"),
+    PairConfig("WETH", "AERO"),
+    PairConfig("WETH", "DEGEN"),
+    PairConfig("WETH", "BRETT"),
+    PairConfig("WETH", "TOSHI"),
+    PairConfig("USDC", "USDbC"),
+    PairConfig("USDC", "DAI"),
+    PairConfig("USDC", "axlUSDC"),
+    PairConfig("USDC", "AERO"),
+    PairConfig("USDC", "cbETH"),
+    PairConfig("USDbC", "axlUSDC"),
 ]
+
+ALL_DEXES = ("uniswap_v3", "aerodrome", "pancakeswap", "sushiswap", "baseswap", "curve", "maverick")
 
 
 # ───────────────────────────── Bot-Parameter ─────────────────────────────
@@ -160,8 +192,8 @@ class BotSettings:
     network: str = field(default_factory=lambda: os.getenv("NETWORK", "mainnet").strip())
     # Mindest-Nettogewinn in USD, ab dem ein Trade als "profitabel" gilt
     min_profit_usd: float = field(default_factory=lambda: _env_float("MIN_PROFIT_USD", 5.0))
-    # Ab welcher Preisdifferenz (in %) überhaupt genauer gerechnet wird
-    min_spread_pct: float = field(default_factory=lambda: _env_float("MIN_SPREAD_PCT", 0.05))
+    # Ab welchem Round-Trip-Spread (in %, NACH Swap-Gebühren, bei Testgröße) genauer gerechnet wird
+    min_spread_pct: float = field(default_factory=lambda: _env_float("MIN_SPREAD_PCT", 0.0))
     # Fiktive Handelsgröße für die Profit-Rechnung
     trade_size_usd: float = field(default_factory=lambda: _env_float("TRADE_SIZE_USD", 10_000))
     # Max. Gas-Einheiten pro Trade (Fork-Test: ~477 000 für einen Round-Trip)
@@ -174,6 +206,18 @@ class BotSettings:
     polling_interval: float = field(default_factory=lambda: _env_float("POLLING_INTERVAL", 10))
     # Adresse des deployten FlashLoanArbitrage-Contracts (optional, für eth_estimateGas)
     arb_contract: Optional[str] = field(default_factory=lambda: os.getenv("ARB_CONTRACT_ADDRESS", "").strip() or None)
+    # Welche DEXes abgefragt werden (Namen siehe ALL_DEXES)
+    active_dexes: Tuple[str, ...] = field(default_factory=lambda: tuple(
+        d.strip() for d in os.getenv("ACTIVE_DEXES", ",".join(ALL_DEXES)).split(",") if d.strip()))
+    # Pools mit weniger Liquidität werden ignoriert (tote Pools liefern absurde Preise)
+    min_pool_liquidity_usd: float = field(default_factory=lambda: _env_float("MIN_POOL_LIQUIDITY_USD", 5_000))
+    # Max. parallele RPC-Requests (öffentliche RPCs: klein halten, sonst 429 Too Many Requests)
+    rpc_workers: int = field(default_factory=lambda: _env_int("RPC_WORKERS", 2))
+    # Größe der Test-Quote für Preise in USD (klein = kaum Preiseinfluss)
+    probe_size_usd: float = field(default_factory=lambda: _env_float("PROBE_SIZE_USD", 25))
+    # Wie viele der besten Routen pro Scan genau (mit Quotes bei voller Größe) gerechnet werden
+    max_opps_per_scan: int = field(default_factory=lambda: _env_int("MAX_OPPS_PER_SCAN", 10))
+    pool_cache_path: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "pools.json")
     db_path: Path = field(default_factory=lambda: PROJECT_ROOT / os.getenv("DB_PATH", "data/bot.sqlite"))
     log_file: Path = field(default_factory=lambda: PROJECT_ROOT / os.getenv("LOG_FILE", "logs/bot.log"))
 

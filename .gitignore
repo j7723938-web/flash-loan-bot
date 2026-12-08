@@ -36,3 +36,6 @@ logs/
 .DS_Store
 .idea/
 .vscode/
+
+# Laufzeitdaten des Bots (DB, Pool-Cache)
+data/
