@@ -13,6 +13,7 @@ Alle Quotes eines Scans laufen gebündelt über Multicall (wenige RPC-Requests).
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
@@ -33,31 +34,64 @@ class PoolRates:
 
 
 @dataclass
-class Opportunity:
-    """Direkte Arbitrage: token_a in sell_pool verkaufen, in buy_pool zurückkaufen."""
+class Hop:
+    """Ein einzelner Swap einer Route."""
 
-    pair: PairConfig
-    sell: PoolRates  # Hin-Swap a → b
-    buy: PoolRates  # Rück-Swap b → a
-    spread_pct: float
+    pool: PoolInfo
+    token_in: str
+    token_out: str
+    rate: float  # token_out pro 1 token_in bei Testgröße (inkl. Gebühr)
+    liquidity_usd: float
+
+
+@dataclass
+class Opportunity:
+    """Eine Arbitrage-Route: Kette von Swaps, die beim Start-Token endet.
+
+    direct:     A → B → A          (2 Hops, zwei verschiedene Pools desselben Paares)
+    triangular: A → B → C → A      (3 Hops über drei Paare, beliebige DEXes)
+    """
+
+    hops: List[Hop]
+    spread_pct: float  # Round-Trip bei Testgröße, nach Swap-Gebühren: (∏ rate − 1) × 100
     route_type: str = "direct"
 
     @property
+    def start(self) -> str:
+        return self.hops[0].token_in
+
+    @property
+    def pair_name(self) -> str:
+        if self.route_type == "direct":
+            return f"{self.hops[0].token_in}/{self.hops[0].token_out}"
+        return "→".join([h.token_in for h in self.hops] + [self.start])
+
+    @property
     def pools(self) -> List[PoolInfo]:
-        return [self.sell.pool, self.buy.pool]
+        return [h.pool for h in self.hops]
+
+    @property
+    def dexes(self) -> List[str]:
+        return [h.pool.dex for h in self.hops]
 
     @property
     def min_liquidity_usd(self) -> float:
-        return min(self.sell.liquidity_usd, self.buy.liquidity_usd)
+        return min(h.liquidity_usd for h in self.hops)
 
     @property
     def route(self) -> str:
-        return f"{self.sell.pool.name} → {self.buy.pool.name}"
+        return " → ".join(f"{h.pool.name}[{h.token_in}→{h.token_out}]" for h in self.hops)
+
+    @property
+    def route_hash(self) -> str:
+        """Stabile Kennung der Route (gleiche Pools + Richtung = gleicher Hash) für die Statistik."""
+        key = "|".join(f"{h.pool.address}:{h.token_in}>{h.token_out}" for h in self.hops)
+        return hashlib.sha1(key.encode()).hexdigest()[:16]
 
     @property
     def description(self) -> str:
-        return (f"{self.pair.name} {self.route} | Round-Trip {self.spread_pct:+.4f}% "
-                f"| min. Liquidität {self.min_liquidity_usd:,.0f}$")
+        return (f"{self.pair_name} [{self.route_type}] {' → '.join(p.name for p in self.pools)} "
+                f"| Round-Trip {self.spread_pct:+.4f}% | min. Liquidität {self.min_liquidity_usd:,.0f}$")
 
 
 class PriceMonitor:
@@ -66,6 +100,7 @@ class PriceMonitor:
         self.settings = settings
         self.best_spread_seen: Tuple[float, str] = (float("-inf"), "-")
         self.last_pool_count = 0
+        self.last_rates: Dict[str, List[PoolRates]] = {}  # für die Dreiecks-Suche (keine Extra-Quotes)
 
     def _probe_amount(self, tok: Token) -> int:
         """Testmenge ≈ PROBE_SIZE_USD (klein genug für vernachlässigbare Slippage)."""
@@ -123,21 +158,27 @@ class PriceMonitor:
     def find_opportunities(self) -> List[Opportunity]:
         """Alle direkten Routen mit Round-Trip-Spread > MIN_SPREAD_PCT, beste zuerst."""
         found: List[Opportunity] = []
-        all_rates = self.pool_rates(PAIRS)
-        pair_by_name = {p.name: p for p in PAIRS}
-        for pair_name, rates in all_rates.items():
-            pair = pair_by_name[pair_name]
+        self.last_rates = self.pool_rates(PAIRS)
+        for rates in self.last_rates.values():
             for x in rates:
                 for y in rates:
                     if x.pool.address == y.pool.address:
                         continue  # Hin und zurück im selben Pool = immer Verlust
-                    spread = (x.rate_ab * y.rate_ba - 1) * 100
-                    opp = Opportunity(pair, x, y, spread)
-                    if spread > self.best_spread_seen[0]:
-                        self.best_spread_seen = (spread, opp.description)
-                    if spread > self.settings.min_spread_pct:
-                        found.append(opp)
+                    a, b = x.pool.token_a, x.pool.token_b
+                    opp = Opportunity(
+                        hops=[Hop(x.pool, a, b, x.rate_ab, x.liquidity_usd),
+                              Hop(y.pool, b, a, y.rate_ba, y.liquidity_usd)],
+                        spread_pct=(x.rate_ab * y.rate_ba - 1) * 100,
+                    )
+                    self.consider(opp, found)
         return sorted(found, key=lambda o: o.spread_pct, reverse=True)
+
+    def consider(self, opp: Opportunity, found: List[Opportunity]) -> None:
+        """Merkt sich die beste Route und sammelt alle über dem Schwellenwert."""
+        if opp.spread_pct > self.best_spread_seen[0]:
+            self.best_spread_seen = (opp.spread_pct, opp.description)
+        if opp.spread_pct > self.settings.min_spread_pct:
+            found.append(opp)
 
     def usd_price(self, symbol: str) -> float:
         return self.registry.usd_price(symbol)

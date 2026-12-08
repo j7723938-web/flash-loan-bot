@@ -1,16 +1,16 @@
-"""Profitabilitätsrechnung für eine Arbitrage-Route.
+"""Profitabilitätsrechnung für eine Arbitrage-Route (direkt oder dreieckig).
 
-Zwei Rechnungen, weil die einfache allein zu optimistisch ist:
+Ablauf:
+1) Trade-Größe: trade_sizer.optimal_trade_size() aus Spread und Liquidität des kleinsten
+   Pools, plus Varianten (¼×, ½×, 1×, 2×) – die Formel ist nur eine Näherung.
+2) Quote (maßgeblich): Jede Größe wird Hop für Hop von den echten Pools simuliert
+   (eth_call über die DEX-Adapter). Alle Größen eines Hops laufen in EINEM Multicall.
+   Darin stecken Swap-Gebühren UND Preiseinfluss (Slippage) des eigenen Trades.
+3) Netto = Quote-Ergebnis − Flash-Loan-Gebühr − Gas (L2 + L1-Datengebühr, in USD)
+4) Profitabel, wenn Netto ≥ dynamischer Mindestprofit = max(MIN_PROFIT_USD, MIN_PROFIT_PCT × Volumen).
 
-1) Modell:  Brutto = Round-Trip-Spread (bei Testgröße, schon NACH Swap-Gebühren) × Volumen
-            Netto  = Brutto − Flash-Loan-Gebühr − Gas
-   Annahme: Der Preis bleibt beim Handeln gleich (keine Slippage).
-
-2) Quote (maßgeblich): Wir fragen die beteiligten Pools, was sie für GENAU dieses Volumen
-   herausgeben würden (On-Chain-Simulation per eth_call, für jeden DEX über seinen Adapter).
-   Darin steckt der Preiseinfluss (Slippage) des eigenen Trades.
-
-Ein Trade gilt nur dann als profitabel, wenn BEIDE Rechnungen ≥ MIN_PROFIT_USD ergeben.
+Das "Modell" (Spread × Volumen, ohne Slippage) wird nur zum Vergleich mitgeloggt –
+es zeigt, wie stark Spot-Preis-Schätzungen danebenliegen.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import logging
 import os
 import time
 from dataclasses import asdict, dataclass
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from eth_account import Account
 from web3 import Web3
@@ -27,6 +27,7 @@ import abis
 from config import AAVE_FLASH_LOANABLE, GAS_PRICE_ORACLE, TOKENS, BotSettings, private_key
 from dex_registry import DexRegistry
 from price_monitor import Opportunity
+from trade_sizer import SizingLimits, candidate_sizes, optimal_trade_size
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +55,10 @@ class DetailedProfit:
     net_profit_usd: float
     # Quote-Rechnung (None, wenn eine Quote fehlschlug)
     quoted_net_profit_usd: Optional[float]
+    min_profit_required_usd: float
+    sizes_tested: str  # z. B. "250/500/1000/2000$"
+    dexes: Tuple[str, ...]
+    route_hash: str
     is_profitable: bool
     reason: str
 
@@ -63,10 +68,11 @@ class DetailedProfit:
     def summary(self) -> str:
         quoted = f"{self.quoted_net_profit_usd:+.2f}$" if self.quoted_net_profit_usd is not None else "n/a"
         return (
-            f"{self.pair} {self.route} | Volumen {self.trade_size_usd:,.0f}$ | "
-            f"Brutto {self.gross_profit_usd:+.2f}$ (Swap-Gebühren {self.swap_fees_usd:.2f}$ enthalten) "
-            f"− FlashFee {self.flash_loan_fee_usd:.2f}$ − Gas {self.gas_cost_usd:.4f}$ "
-            f"= Netto(Modell) {self.net_profit_usd:+.2f}$ | Netto(Quote) {quoted}"
+            f"{self.pair} [{self.route_type}, {' → '.join(self.dexes)}] | Spread {self.spread_pct:+.4f}% | "
+            f"Größe {self.trade_size_usd:,.0f}$ (getestet {self.sizes_tested}) | "
+            f"Netto(Quote) {quoted} vs. Modell {self.net_profit_usd:+.2f}$ | "
+            f"FlashFee {self.flash_loan_fee_usd:.2f}$, Gas {self.gas_cost_usd:.4f}$ | "
+            f"min. Pool {self.min_pool_liquidity_usd:,.0f}$"
         )
 
 
@@ -111,13 +117,16 @@ class ProfitCalculator:
         Achtung: estimateGas simuliert die Transaktion. Ist der Trade unprofitabel,
         revertet die Simulation (InsufficientProfit) → dann ebenfalls Standardwert.
         """
-        sell, buy = opp.sell.pool, opp.buy.pool
+        default = self.settings.default_gas_units + self.settings.gas_per_extra_hop * (len(opp.hops) - 2)
+        if self.arb is None or opp.route_type != "direct":
+            return default, "default"
+        sell, buy = opp.pools
         supported = {sell.dex, buy.dex} == {"uniswap_v3", "aerodrome"} and \
             all(p.dex != "aerodrome" or dict(p.params).get("kind") == "v2" for p in (sell, buy))
-        if self.arb is None or not supported:
-            return self.settings.default_gas_units, "default"
+        if not supported:
+            return default, "default"
         uni, aero = (sell, buy) if sell.dex == "uniswap_v3" else (buy, sell)
-        a, b = TOKENS[opp.pair.token_a], TOKENS[opp.pair.token_b]
+        a, b = TOKENS[opp.hops[0].token_in], TOKENS[opp.hops[0].token_out]
         params = (b.address, uni.param("fee"), aero.param("stable"), sell.dex == "uniswap_v3",
                   0, 0, int(time.time()) + 60)
         try:
@@ -126,7 +135,7 @@ class ProfitCalculator:
             return int(units * 1.2), "eth_estimateGas"  # +20 % Sicherheitspuffer
         except Exception as exc:
             log.debug("estimate_gas revertet (%s) → Standardwert", exc)
-            return self.settings.default_gas_units, "default"
+            return default, "default"
 
     def l1_fee_wei(self) -> int:
         """Base postet jede Transaktion komprimiert auf Ethereum (L1) → zusätzliche Gebühr.
@@ -149,59 +158,83 @@ class ProfitCalculator:
 
     # ───────────── Quotes ─────────────
 
-    def quoted_round_trip(self, opp: Opportunity, amount_raw: int) -> Optional[int]:
-        """Wie viel token_a kommt nach beiden Swaps zurück? (kleinste Einheiten)"""
-        a, b = TOKENS[opp.pair.token_a], TOKENS[opp.pair.token_b]
-        mid = self.registry.quote(opp.sell.pool, a, amount_raw)
-        if not mid:
-            return None
-        return self.registry.quote(opp.buy.pool, b, mid)
+    def quoted_round_trip(self, opp: Opportunity, amounts: List[int]) -> List[Optional[int]]:
+        """Simuliert die Route Hop für Hop für mehrere Startmengen gleichzeitig.
+
+        Returns:
+            Pro Startmenge die Endmenge des Start-Tokens (None, wenn ein Hop fehlschlug).
+        """
+        current: List[Optional[int]] = list(amounts)
+        for hop in opp.hops:
+            tok_in = TOKENS[hop.token_in]
+            idx = [k for k, amt in enumerate(current) if amt]
+            outs = self.registry.quote_many([(hop.pool, tok_in, current[k]) for k in idx])
+            nxt: List[Optional[int]] = [None] * len(current)
+            for k, out in zip(idx, outs):
+                nxt[k] = out
+            current = nxt
+        return current
 
     # ───────────── Hauptrechnung ─────────────
 
-    def calculate(self, opp: Opportunity, volume_usd: Optional[float] = None) -> DetailedProfit:
+    def min_profit_for(self, volume_usd: float) -> float:
+        """Dynamischer Mindestprofit: max(MIN_PROFIT_USD, MIN_PROFIT_PCT % des Volumens)."""
+        return max(self.settings.min_profit_usd, volume_usd * self.settings.min_profit_pct / 100)
+
+    def calculate(self, opp: Opportunity) -> DetailedProfit:
         s = self.settings
-        a = TOKENS[opp.pair.token_a]
-        usd_a = self.registry.usd_price(a.symbol)
+        start = TOKENS[opp.start]
+        usd_start = self.registry.usd_price(start.symbol)
 
-        volume_usd = volume_usd if volume_usd is not None else s.trade_size_usd
-        amount_token = volume_usd / usd_a
-        amount_raw = int(amount_token * 10**a.decimals)
+        # 1) Größen bestimmen
+        limits = SizingLimits(min_trade_usd=s.min_trade_usd, max_trade_usd=s.max_trade_usd,
+                              max_pool_impact_pct=s.max_pool_impact_pct)
+        base = optimal_trade_size(opp.min_liquidity_usd, opp.spread_pct, limits)
+        sizes = candidate_sizes(base, opp.min_liquidity_usd, limits) or [s.min_trade_usd]
+        amounts = [int(v / usd_start * 10**start.decimals) for v in sizes]
 
-        # 1) Modell
-        gross = volume_usd * opp.spread_pct / 100
-        swap_fees = volume_usd * sum(p.fee_pct or 0 for p in opp.pools) / 100
-        flash_fee = volume_usd * self.flash_premium_bps / 10_000
-        gas_units, gas_source = self.estimate_gas_units(opp, amount_raw)
+        # 2) Gas (gleich für alle Größen)
+        gas_units, gas_source = self.estimate_gas_units(opp, amounts[-1])
         gas_gwei, l1_eth, gas_eth, gas_usd = self.gas_cost(gas_units)
-        net = gross - flash_fee - gas_usd
 
-        # 2) Quote
-        quoted_net = None
-        back_raw = self.quoted_round_trip(opp, amount_raw)
-        if back_raw is not None:
-            quoted_net = (back_raw - amount_raw) / 10**a.decimals * usd_a - flash_fee - gas_usd
+        # 3) Alle Größen per Quote durchspielen, beste nehmen
+        backs = self.quoted_round_trip(opp, amounts)
+        best_k, best_net = len(sizes) - 1, None
+        for k, (vol, amt, back) in enumerate(zip(sizes, amounts, backs)):
+            if back is None:
+                continue
+            net_k = (back - amt) / 10**start.decimals * usd_start \
+                - vol * self.flash_premium_bps / 10_000 - gas_usd
+            if best_net is None or net_k > best_net:
+                best_k, best_net = k, net_k
 
-        # Entscheidung
-        if a.symbol not in AAVE_FLASH_LOANABLE:
-            ok, reason = False, f"{a.symbol} ist bei Aave nicht per Flash Loan leihbar"
+        volume_usd = sizes[best_k]
+        flash_fee = volume_usd * self.flash_premium_bps / 10_000
+        gross_model = volume_usd * opp.spread_pct / 100
+        net_model = gross_model - flash_fee - gas_usd
+        swap_fees = volume_usd * sum(p.fee_pct or 0 for p in opp.pools) / 100
+        required = self.min_profit_for(volume_usd)
+
+        # 4) Entscheidung – nur auf Basis echter Quotes
+        if start.symbol not in AAVE_FLASH_LOANABLE:
+            ok, reason = False, f"{start.symbol} ist bei Aave nicht per Flash Loan leihbar"
         elif gas_units > s.max_gas_per_trade:
             ok, reason = False, f"Gas {gas_units} > MAX_GAS_PER_TRADE {s.max_gas_per_trade}"
-        elif net < s.min_profit_usd:
-            ok, reason = False, f"Modell-Netto {net:+.2f}$ < MIN_PROFIT_USD {s.min_profit_usd}$"
-        elif quoted_net is None:
+        elif best_net is None:
             ok, reason = False, "keine Quote verfügbar (zur Sicherheit unprofitabel)"
-        elif quoted_net < s.min_profit_usd:
-            ok, reason = False, f"Quote-Netto {quoted_net:+.2f}$ < MIN_PROFIT_USD (Slippage frisst den Spread)"
+        elif best_net < required:
+            ok, reason = False, f"Quote-Netto {best_net:+.2f}$ < Mindestprofit {required:.2f}$"
         else:
-            ok, reason = True, "beide Rechnungen über MIN_PROFIT_USD"
+            ok, reason = True, f"Quote-Netto {best_net:+.2f}$ ≥ Mindestprofit {required:.2f}$"
 
         return DetailedProfit(
-            pair=opp.pair.name, route=opp.route, route_type=opp.route_type, num_hops=len(opp.pools),
-            trade_size_usd=volume_usd, trade_size_token=amount_token, spread_pct=opp.spread_pct,
+            pair=opp.pair_name, route=opp.route, route_type=opp.route_type, num_hops=len(opp.hops),
+            trade_size_usd=volume_usd, trade_size_token=volume_usd / usd_start, spread_pct=opp.spread_pct,
             min_pool_liquidity_usd=opp.min_liquidity_usd,
-            gross_profit_usd=gross, swap_fees_usd=swap_fees, flash_loan_fee_usd=flash_fee,
+            gross_profit_usd=gross_model, swap_fees_usd=swap_fees, flash_loan_fee_usd=flash_fee,
             gas_units=gas_units, gas_estimate_source=gas_source, gas_price_gwei=gas_gwei,
-            l1_fee_eth=l1_eth, gas_cost_eth=gas_eth, gas_cost_usd=gas_usd, net_profit_usd=net,
-            quoted_net_profit_usd=quoted_net, is_profitable=ok, reason=reason,
+            l1_fee_eth=l1_eth, gas_cost_eth=gas_eth, gas_cost_usd=gas_usd, net_profit_usd=net_model,
+            quoted_net_profit_usd=best_net, min_profit_required_usd=required,
+            sizes_tested="/".join(f"{v:,.0f}" for v in sizes) + "$",
+            dexes=tuple(opp.dexes), route_hash=opp.route_hash, is_profitable=ok, reason=reason,
         )

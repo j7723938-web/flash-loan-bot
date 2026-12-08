@@ -18,6 +18,7 @@ import threading
 import time
 import warnings
 from pathlib import Path
+from typing import Optional
 
 # Das macOS-System-Python ist mit LibreSSL gebaut → urllib3 warnt bei jedem Start.
 # Funktioniert trotzdem; wir blenden die Warnung aus, damit die Ausgabe lesbar bleibt.
@@ -34,6 +35,7 @@ from dex_registry import DexRegistry  # noqa: E402
 from price_monitor import PriceMonitor  # noqa: E402
 from profit_calculator import ProfitCalculator  # noqa: E402
 from rpc import FailoverHTTPProvider  # noqa: E402
+from triangular import TriangularScanner  # noqa: E402
 
 log = logging.getLogger("bot")
 
@@ -43,6 +45,7 @@ class Stats:
         self.started = time.time()
         self.scans = 0
         self.opportunities = 0
+        self.triangular = 0
         self.profitable = 0
         self.errors = 0
         self.best_spread = 0.0
@@ -54,7 +57,8 @@ class Stats:
         return (
             "\n══════════════ Statistik ══════════════\n"
             f"Laufzeit: {runtime:.0f}s, {self.scans} Scans, {self.errors} Fehler\n"
-            f"{self.opportunities} Opportunities gefunden, {self.profitable} davon profitabel, "
+            f"{self.opportunities} Opportunities gefunden ({self.triangular} dreieckig), "
+            f"{self.profitable} davon profitabel, "
             f"bester Spread: {best_val:.4f}%\n"
             f"  ↳ {best_desc}\n"
             "═══════════════════════════════════════"
@@ -79,8 +83,8 @@ def connect(settings: BotSettings) -> Web3:
     return w3
 
 
-def scan_once(monitor: PriceMonitor, calc: ProfitCalculator, db: Database,
-              settings: BotSettings, stats: Stats, stop: threading.Event) -> None:
+def scan_once(monitor: PriceMonitor, tri: Optional[TriangularScanner], calc: ProfitCalculator,
+              db: Database, settings: BotSettings, stats: Stats, stop: threading.Event) -> None:
     stats.scans += 1
     calc.begin_scan()
     t0 = time.time()
@@ -92,19 +96,30 @@ def scan_once(monitor: PriceMonitor, calc: ProfitCalculator, db: Database,
         log.warning("Tages-Gasbudget erschöpft (%.5f / %.5f ETH) – Trades wären gesperrt.",
                     spent, settings.daily_gas_limit_eth)
 
+    # 1) Direkte Routen (holt dabei die Testkurse aller Pools)
     opportunities = monitor.find_opportunities()
-    log.info("Scan #%d: %d liquide Pools verglichen in %.1fs, %d Routen mit Round-Trip > %.3f%%",
-             stats.scans, monitor.last_pool_count, time.time() - t0, len(opportunities), settings.min_spread_pct)
+    n_direct = len(opportunities)
+    # 2) Dreiecke – nutzt dieselben Testkurse, kostet keine zusätzlichen RPC-Aufrufe
+    if tri is not None:
+        for opp in tri.find_opportunities(monitor.last_rates):
+            monitor.consider(opp, opportunities)
+    log.info("Scan #%d: %d liquide Pools in %.1fs | Routen mit Round-Trip > %.3f%%: %d direkt, %d dreieckig",
+             stats.scans, monitor.last_pool_count, time.time() - t0, settings.min_spread_pct,
+             n_direct, len(opportunities) - n_direct)
     if not opportunities:
         best, desc = monitor.best_spread_seen
         log.info("   bisher beste Route: %.4f%% – %s", best, desc)
         return
 
-    # Nur die besten N genau durchrechnen (jede Rechnung kostet RPC-Aufrufe)
+    # 3) Reihenfolge: Routen, die laut Historie schon profitabel waren, zuerst ("Lernen"),
+    #    dann nach Spread. Nur die besten N genau durchrechnen (jede Rechnung kostet RPC).
+    promising = db.promising_routes()
+    opportunities.sort(key=lambda o: (promising.get(o.route_hash, float("-inf")), o.spread_pct), reverse=True)
     for opp in opportunities[: settings.max_opps_per_scan]:
         if stop.is_set():  # Ctrl+C während des Scans → nicht erst alle durchrechnen
             break
         stats.opportunities += 1
+        stats.triangular += opp.route_type == "triangular"
         if opp.spread_pct > stats.best_spread:
             stats.best_spread, stats.best_spread_desc = opp.spread_pct, opp.description
         try:
@@ -115,14 +130,21 @@ def scan_once(monitor: PriceMonitor, calc: ProfitCalculator, db: Database,
             continue
 
         db.log_opportunity(
-            token_pair=opp.pair.name,
+            token_pair=opp.pair_name,
             route=profit.route,
-            dex_a_price=opp.sell.rate_ab,
-            dex_b_price=1 / opp.buy.rate_ba,
+            dex_a_price=opp.hops[0].rate,  # Kurs erster Hop (Testgröße)
+            dex_b_price=opp.hops[-1].rate,  # Kurs letzter Hop
             spread_pct=opp.spread_pct,
             estimated_profit=profit.net_profit_usd,
             quoted_profit=profit.quoted_net_profit_usd,
             is_profitable=profit.is_profitable,
+            route_type=opp.route_type,
+            num_hops=len(opp.hops),
+            dexes_used=opp.dexes,
+            pool_liquidity=opp.min_liquidity_usd,
+            gas_cost_usd=profit.gas_cost_usd,
+            trade_size_usd=profit.trade_size_usd,
+            route_hash=opp.route_hash,
         )
 
         if profit.is_profitable:
@@ -142,10 +164,12 @@ def main() -> int:
 
     settings = BotSettings()
     setup_logging(settings.log_file, logging.DEBUG if args.debug else logging.INFO)
-    log.info("Starte Bot | Netz=%s | %d Paare | MIN_SPREAD=%.3f%% | MIN_PROFIT=%.2f$ | Volumen=%.0f$ | "
-             "min. Pool-Liquidität=%.0f$ | Intervall=%ss",
+    log.info("Starte Bot | Netz=%s | %d Paare | MIN_SPREAD=%.3f%% | Mindestprofit=max(%.2f$, %.2f%%) | "
+             "Größe %.0f–%.0f$ (max. %.1f%% Pool) | min. Pool-Liquidität=%.0f$ | Dreiecke=%s | Intervall=%ss",
              settings.network, len(PAIRS), settings.min_spread_pct, settings.min_profit_usd,
-             settings.trade_size_usd, settings.min_pool_liquidity_usd, settings.polling_interval)
+             settings.min_profit_pct, settings.min_trade_usd, settings.max_trade_usd,
+             settings.max_pool_impact_pct, settings.min_pool_liquidity_usd,
+             "an" if settings.enable_triangular else "aus", settings.polling_interval)
 
     # ── Graceful Shutdown ──
     # Ctrl+C sendet SIGINT. Statt den Bot mitten in einer DB-Schreiboperation abzuwürgen,
@@ -177,6 +201,7 @@ def main() -> int:
         log.info("Pools gefunden in %.0fs: %s", time.time() - t0,
                  ", ".join(f"{dex}={n}" for dex, n in counts.items()))
         monitor = PriceMonitor(registry, settings)
+        tri = TriangularScanner(PAIRS, settings.max_hops) if settings.enable_triangular else None
         calc = ProfitCalculator(w3, registry, settings)
         log.info("Aave-Flash-Loan-Gebühr: %d bps | WETH ≈ %.2f $ | Gas-Schätzung: %s",
                  calc.flash_premium_bps, registry.usd_price("WETH"),
@@ -184,7 +209,7 @@ def main() -> int:
 
         while not stop.is_set():
             try:
-                scan_once(monitor, calc, db, settings, stats, stop)
+                scan_once(monitor, tri, calc, db, settings, stats, stop)
             except Exception as exc:  # z. B. RPC-Timeout – Bot soll weiterlaufen
                 stats.errors += 1
                 log.error("Scan fehlgeschlagen: %s", exc)

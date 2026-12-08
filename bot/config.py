@@ -180,6 +180,9 @@ PAIRS: List[PairConfig] = [
     PairConfig("USDC", "AERO"),
     PairConfig("USDC", "cbETH"),
     PairConfig("USDbC", "axlUSDC"),
+    # für Dreiecke aus der Spec: WETH/USDC/DEGEN und WETH/USDbC/axlUSDC
+    PairConfig("USDC", "DEGEN"),
+    PairConfig("WETH", "axlUSDC"),
 ]
 
 ALL_DEXES = ("uniswap_v3", "aerodrome", "pancakeswap", "sushiswap", "baseswap", "curve", "maverick")
@@ -191,15 +194,25 @@ ALL_DEXES = ("uniswap_v3", "aerodrome", "pancakeswap", "sushiswap", "baseswap", 
 class BotSettings:
     network: str = field(default_factory=lambda: os.getenv("NETWORK", "mainnet").strip())
     # Mindest-Nettogewinn in USD, ab dem ein Trade als "profitabel" gilt
-    min_profit_usd: float = field(default_factory=lambda: _env_float("MIN_PROFIT_USD", 5.0))
+    min_profit_usd: float = field(default_factory=lambda: _env_float("MIN_PROFIT_USD", 0.5))
+    # ... oder MIN_PROFIT_PCT % des Volumens, je nachdem was größer ist
+    min_profit_pct: float = field(default_factory=lambda: _env_float("MIN_PROFIT_PCT", 0.1))
     # Ab welchem Round-Trip-Spread (in %, NACH Swap-Gebühren, bei Testgröße) genauer gerechnet wird
     min_spread_pct: float = field(default_factory=lambda: _env_float("MIN_SPREAD_PCT", 0.0))
-    # Fiktive Handelsgröße für die Profit-Rechnung
-    trade_size_usd: float = field(default_factory=lambda: _env_float("TRADE_SIZE_USD", 10_000))
+    # Trade-Größe (dynamisch, siehe trade_sizer.py): Grenzen
+    min_trade_usd: float = field(default_factory=lambda: _env_float("MIN_TRADE_USD", 100))
+    max_trade_usd: float = field(default_factory=lambda: _env_float("MAX_TRADE_USD", 20_000))
+    max_pool_impact_pct: float = field(default_factory=lambda: _env_float("MAX_POOL_IMPACT_PCT", 2.0))
+    # Dreiecks-Arbitrage
+    enable_triangular: bool = field(default_factory=lambda: os.getenv("ENABLE_TRIANGULAR", "true").strip().lower()
+                                    in ("1", "true", "yes", "ja"))
+    max_hops: int = field(default_factory=lambda: _env_int("MAX_HOPS", 3))
     # Max. Gas-Einheiten pro Trade (Fork-Test: ~477 000 für einen Round-Trip)
     max_gas_per_trade: int = field(default_factory=lambda: _env_int("MAX_GAS_PER_TRADE", 700_000))
     # Fallback-Schätzung, wenn eth_estimateGas nicht möglich ist
     default_gas_units: int = field(default_factory=lambda: _env_int("DEFAULT_GAS_UNITS", 480_000))
+    # Zusätzliches Gas je weiterem Swap (Dreieck = 3 Swaps statt 2)
+    gas_per_extra_hop: int = field(default_factory=lambda: _env_int("GAS_PER_EXTRA_HOP", 150_000))
     # Max. Gas-Ausgaben pro Tag in ETH – darüber werden keine Trades mehr ausgelöst
     daily_gas_limit_eth: float = field(default_factory=lambda: _env_float("DAILY_GAS_LIMIT", 0.005))
     # Sekunden zwischen zwei Scans
