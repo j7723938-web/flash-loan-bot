@@ -81,31 +81,48 @@ GAS_PRICE_ORACLE = [
     _fn("getL1Fee", [("data", "bytes")], [("", "uint256")]),
 ]
 
+_HOP = {"name": "hops", "type": "tuple[]", "components": [
+    {"name": "dex", "type": "uint8"},
+    {"name": "target", "type": "address"},
+    {"name": "tokenIn", "type": "address"},
+    {"name": "tokenOut", "type": "address"},
+    {"name": "fee", "type": "uint24"},
+    {"name": "tickSpacing", "type": "int24"},
+    {"name": "stable", "type": "bool"},
+    {"name": "factory", "type": "address"},
+    {"name": "i", "type": "int128"},
+    {"name": "j", "type": "int128"},
+    {"name": "minAmountOut", "type": "uint256"},
+]}
+
+# FlashLoanArbitrage v2 (Multi-Hop, Aave oder Balancer)
 FLASH_LOAN_ARBITRAGE = [
     {
         "type": "function",
-        "name": "requestFlashLoan",
+        "name": "executeArbitrage",
         "stateMutability": "nonpayable",
         "inputs": [
+            {"name": "source", "type": "uint8"},  # 0 = Aave, 1 = Balancer
             {"name": "asset", "type": "address"},
             {"name": "amount", "type": "uint256"},
-            {
-                "name": "p",
-                "type": "tuple",
-                "components": [
-                    {"name": "tokenOut", "type": "address"},
-                    {"name": "uniswapFee", "type": "uint24"},
-                    {"name": "aerodromeStable", "type": "bool"},
-                    {"name": "uniswapFirst", "type": "bool"},
-                    {"name": "minOutFirstSwap", "type": "uint256"},
-                    {"name": "minProfit", "type": "uint256"},
-                    {"name": "deadline", "type": "uint256"},
-                ],
-            },
+            {"name": "p", "type": "tuple", "components": [
+                _HOP,
+                {"name": "minProfit", "type": "uint256"},
+                {"name": "deadline", "type": "uint256"},
+            ]},
         ],
         "outputs": [],
     },
     _fn("owner", [], [("", "address")]),
+    _fn("allowedTarget", [("target", "address")], [("", "bool")]),
+]
+
+# Balancer V2 Vault: Flash-Loan-Gebühr steht im ProtocolFeesCollector
+BALANCER_VAULT = [
+    _fn("getProtocolFeesCollector", [], [("", "address")]),
+]
+BALANCER_FEES_COLLECTOR = [
+    _fn("getFlashLoanFeePercentage", [], [("", "uint256")]),  # 1e18 = 100 %
 ]
 
 

@@ -7,6 +7,7 @@ Ablauf:
    (eth_call über die DEX-Adapter). Alle Größen eines Hops laufen in EINEM Multicall.
    Darin stecken Swap-Gebühren UND Preiseinfluss (Slippage) des eigenen Trades.
 3) Netto = Quote-Ergebnis − Flash-Loan-Gebühr − Gas (L2 + L1-Datengebühr, in USD)
+   Flash-Quelle: Balancer (0 %), wenn der Vault genug vom Start-Token hat, sonst Aave (0,05 %).
 4) Profitabel, wenn Netto ≥ dynamischer Mindestprofit = max(MIN_PROFIT_USD, MIN_PROFIT_PCT × Volumen).
 
 Das "Modell" (Spread × Volumen, ohne Slippage) wird nur zum Vergleich mitgeloggt –
@@ -24,7 +25,8 @@ from eth_account import Account
 from web3 import Web3
 
 import abis
-from config import AAVE_FLASH_LOANABLE, GAS_PRICE_ORACLE, TOKENS, BotSettings, private_key
+import route_encoder as enc
+from config import AAVE_FLASH_LOANABLE, BALANCER_VAULT, GAS_PRICE_ORACLE, TOKENS, BotSettings, private_key
 from dex_registry import DexRegistry
 from price_monitor import Opportunity
 from trade_sizer import SizingLimits, candidate_sizes, optimal_trade_size
@@ -46,8 +48,10 @@ class DetailedProfit:
     gross_profit_usd: float
     swap_fees_usd: float  # nur Info – im Spread bereits enthalten
     flash_loan_fee_usd: float
+    flash_source: str  # "aave" / "balancer"
+    executable: bool  # kann der Contract die Route ausführen? (Maverick: nein)
     gas_units: int
-    gas_estimate_source: str  # "eth_estimateGas" oder "default"
+    gas_estimate_source: str  # "eth_estimateGas" oder "modell"
     gas_price_gwei: float
     l1_fee_eth: float
     gas_cost_eth: float  # L2-Ausführung + L1-Datengebühr
@@ -71,7 +75,8 @@ class DetailedProfit:
             f"{self.pair} [{self.route_type}, {' → '.join(self.dexes)}] | Spread {self.spread_pct:+.4f}% | "
             f"Größe {self.trade_size_usd:,.0f}$ (getestet {self.sizes_tested}) | "
             f"Netto(Quote) {quoted} vs. Modell {self.net_profit_usd:+.2f}$ | "
-            f"FlashFee {self.flash_loan_fee_usd:.2f}$, Gas {self.gas_cost_usd:.4f}$ | "
+            f"FlashFee {self.flash_loan_fee_usd:.2f}$ ({self.flash_source}), Gas {self.gas_cost_usd:.4f}$ "
+            f"({self.gas_units / 1000:.0f}k) | "
             f"min. Pool {self.min_pool_liquidity_usd:,.0f}$"
         )
 
@@ -87,6 +92,17 @@ class ProfitCalculator:
         aave = w3.eth.contract(address=net.aave_pool, abi=abis.AAVE_POOL)
         self.flash_premium_bps = aave.functions.FLASHLOAN_PREMIUM_TOTAL().call()
         self.gas_oracle = w3.eth.contract(address=GAS_PRICE_ORACLE, abi=abis.GAS_PRICE_ORACLE)
+
+        # Balancer: Gebühr (1e18 = 100 %) einmal lesen; nur auf Mainnet vorhanden
+        self.balancer_fee_bps: Optional[float] = None
+        if settings.network == "mainnet" and settings.flash_source != "aave":
+            try:
+                vault = w3.eth.contract(address=Web3.to_checksum_address(BALANCER_VAULT), abi=abis.BALANCER_VAULT)
+                collector = w3.eth.contract(address=vault.functions.getProtocolFeesCollector().call(),
+                                            abi=abis.BALANCER_FEES_COLLECTOR)
+                self.balancer_fee_bps = collector.functions.getFlashLoanFeePercentage().call() / 1e14
+            except Exception as exc:
+                log.warning("Balancer-Gebühr nicht lesbar (%s) – nur Aave", exc)
 
         # Für eth_estimateGas brauchen wir den deployten Contract UND die Owner-Adresse
         self.arb = None
@@ -110,32 +126,39 @@ class ProfitCalculator:
 
     # ───────────── Gas ─────────────
 
-    def estimate_gas_units(self, opp: Opportunity, amount_raw: int) -> Tuple[int, str]:
-        """eth_estimateGas auf requestFlashLoan – nur möglich, wenn der deployte Contract
-        die Route kann (v1-Contract: Uniswap V3 ↔ Aerodrome V2). Sonst Standardwert.
+    def choose_flash_source(self, symbol: str, amount_raw: int) -> Tuple[int, float]:
+        """→ (Quelle für den Contract, Gebühr in Basispunkten).
+
+        Balancer (0 %) nur, wenn erlaubt und der Vault den Betrag vorrätig hat.
+        """
+        mode = self.settings.flash_source
+        if self.balancer_fee_bps is not None and mode in ("auto", "balancer"):
+            token = TOKENS[symbol]
+            available = int(self._cached(f"bal:{symbol}", lambda: self.w3.eth.contract(
+                address=token.address, abi=abis.ERC20).functions.balanceOf(BALANCER_VAULT).call()))
+            if amount_raw <= available and (mode == "balancer" or self.balancer_fee_bps < self.flash_premium_bps):
+                return enc.FLASH_BALANCER, self.balancer_fee_bps
+        return enc.FLASH_AAVE, float(self.flash_premium_bps)
+
+    def estimate_gas_units(self, opp: Opportunity, amount_raw: int, source: int) -> Tuple[int, str]:
+        """eth_estimateGas auf executeArbitrage, wenn der Contract deployt ist; sonst Gas-Modell.
 
         Achtung: estimateGas simuliert die Transaktion. Ist der Trade unprofitabel,
-        revertet die Simulation (InsufficientProfit) → dann ebenfalls Standardwert.
+        revertet die Simulation (InsufficientProfit) → dann ebenfalls Modellwert.
         """
-        default = self.settings.default_gas_units + self.settings.gas_per_extra_hop * (len(opp.hops) - 2)
-        if self.arb is None or opp.route_type != "direct":
-            return default, "default"
-        sell, buy = opp.pools
-        supported = {sell.dex, buy.dex} == {"uniswap_v3", "aerodrome"} and \
-            all(p.dex != "aerodrome" or dict(p.params).get("kind") == "v2" for p in (sell, buy))
-        if not supported:
-            return default, "default"
-        uni, aero = (sell, buy) if sell.dex == "uniswap_v3" else (buy, sell)
-        a, b = TOKENS[opp.hops[0].token_in], TOKENS[opp.hops[0].token_out]
-        params = (b.address, uni.param("fee"), aero.param("stable"), sell.dex == "uniswap_v3",
-                  0, 0, int(time.time()) + 60)
+        model = enc.estimate_route_gas(opp, source)
+        if self.arb is None:
+            return model, "modell"
+        params = enc.encode_route(opp, 0, int(time.time()) + 60)
+        if params is None:
+            return model, "modell"
         try:
-            units = self.arb.functions.requestFlashLoan(a.address, amount_raw, params).estimate_gas(
-                {"from": self.sender})
+            units = self.arb.functions.executeArbitrage(
+                source, TOKENS[opp.start].address, amount_raw, params).estimate_gas({"from": self.sender})
             return int(units * 1.2), "eth_estimateGas"  # +20 % Sicherheitspuffer
         except Exception as exc:
-            log.debug("estimate_gas revertet (%s) → Standardwert", exc)
-            return default, "default"
+            log.debug("estimate_gas revertet (%s) → Modellwert", exc)
+            return model, "modell"
 
     def l1_fee_wei(self) -> int:
         """Base postet jede Transaktion komprimiert auf Ethereum (L1) → zusätzliche Gebühr.
@@ -193,8 +216,9 @@ class ProfitCalculator:
         sizes = candidate_sizes(base, opp.min_liquidity_usd, limits) or [s.min_trade_usd]
         amounts = [int(v / usd_start * 10**start.decimals) for v in sizes]
 
-        # 2) Gas (gleich für alle Größen)
-        gas_units, gas_source = self.estimate_gas_units(opp, amounts[-1])
+        # 2) Flash-Quelle (für die größte Größe) und Gas – gleich für alle Größen
+        source, flash_bps = self.choose_flash_source(start.symbol, amounts[-1])
+        gas_units, gas_source = self.estimate_gas_units(opp, amounts[-1], source)
         gas_gwei, l1_eth, gas_eth, gas_usd = self.gas_cost(gas_units)
 
         # 3) Alle Größen per Quote durchspielen, beste nehmen
@@ -204,20 +228,23 @@ class ProfitCalculator:
             if back is None:
                 continue
             net_k = (back - amt) / 10**start.decimals * usd_start \
-                - vol * self.flash_premium_bps / 10_000 - gas_usd
+                - vol * flash_bps / 10_000 - gas_usd
             if best_net is None or net_k > best_net:
                 best_k, best_net = k, net_k
 
         volume_usd = sizes[best_k]
-        flash_fee = volume_usd * self.flash_premium_bps / 10_000
+        flash_fee = volume_usd * flash_bps / 10_000
         gross_model = volume_usd * opp.spread_pct / 100
         net_model = gross_model - flash_fee - gas_usd
         swap_fees = volume_usd * sum(p.fee_pct or 0 for p in opp.pools) / 100
         required = self.min_profit_for(volume_usd)
 
         # 4) Entscheidung – nur auf Basis echter Quotes
-        if start.symbol not in AAVE_FLASH_LOANABLE:
-            ok, reason = False, f"{start.symbol} ist bei Aave nicht per Flash Loan leihbar"
+        executable = enc.is_executable(opp)
+        if source == enc.FLASH_AAVE and start.symbol not in AAVE_FLASH_LOANABLE:
+            ok, reason = False, f"{start.symbol} ist weder bei Aave noch (genug) bei Balancer leihbar"
+        elif not executable:
+            ok, reason = False, "Route enthält einen DEX, den der Contract nicht handeln kann (Maverick)"
         elif gas_units > s.max_gas_per_trade:
             ok, reason = False, f"Gas {gas_units} > MAX_GAS_PER_TRADE {s.max_gas_per_trade}"
         elif best_net is None:
@@ -232,6 +259,7 @@ class ProfitCalculator:
             trade_size_usd=volume_usd, trade_size_token=volume_usd / usd_start, spread_pct=opp.spread_pct,
             min_pool_liquidity_usd=opp.min_liquidity_usd,
             gross_profit_usd=gross_model, swap_fees_usd=swap_fees, flash_loan_fee_usd=flash_fee,
+            flash_source="balancer" if source == enc.FLASH_BALANCER else "aave", executable=executable,
             gas_units=gas_units, gas_estimate_source=gas_source, gas_price_gwei=gas_gwei,
             l1_fee_eth=l1_eth, gas_cost_eth=gas_eth, gas_cost_usd=gas_usd, net_profit_usd=net_model,
             quoted_net_profit_usd=best_net, min_profit_required_usd=required,

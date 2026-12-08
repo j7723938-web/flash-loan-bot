@@ -10,6 +10,9 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IFlashLoanSimpleReceiver} from "@aave/core-v3/contracts/flashloan/interfaces/IFlashLoanSimpleReceiver.sol";
 import {IUniswapV3Router} from "../../src/interfaces/IUniswapV3Router.sol";
 import {IAerodromeRouter} from "../../src/interfaces/IAerodromeRouter.sol";
+import {ISwapRouterV3} from "../../src/interfaces/ISwapRouterV3.sol";
+import {ISlipstreamRouter} from "../../src/interfaces/ISlipstreamRouter.sol";
+import {IFlashLoanRecipient} from "../../src/interfaces/IBalancerVault.sol";
 
 /// @notice ERC20-Token, den jeder beliebig "drucken" kann (nur für Tests!).
 contract MockERC20 is ERC20 {
@@ -32,9 +35,7 @@ contract MockERC20 is ERC20 {
 contract MockAavePool {
     uint256 public premiumBps = 5; // 0,05 % wie auf Base Mainnet
 
-    function flashLoanSimple(address receiver, address asset, uint256 amount, bytes calldata params, uint16)
-        external
-    {
+    function flashLoanSimple(address receiver, address asset, uint256 amount, bytes calldata params, uint16) external {
         uint256 premium = (amount * premiumBps) / 10_000;
         // 1. Geld an den Empfänger
         IERC20(asset).transfer(receiver, amount);
@@ -97,5 +98,89 @@ contract MockAerodromeRouter is MockDex {
         amounts = new uint256[](2);
         amounts[0] = amountIn;
         amounts[1] = _swap(routes[0].from, routes[0].to, amountIn, amountOutMin, to);
+    }
+}
+
+/// @notice PancakeSwap-/SushiSwap-V3-Router (Struct MIT deadline)
+contract MockSwapRouterV3 is MockDex {
+    function exactInputSingle(ISwapRouterV3.ExactInputSingleParams calldata p) external payable returns (uint256) {
+        require(block.timestamp <= p.deadline, "MockV3: expired");
+        return _swap(p.tokenIn, p.tokenOut, p.amountIn, p.amountOutMinimum, p.recipient);
+    }
+}
+
+/// @notice Aerodrome-Slipstream-Router (tickSpacing statt fee)
+contract MockSlipstreamRouter is MockDex {
+    int24 public lastTickSpacing;
+
+    function exactInputSingle(ISlipstreamRouter.ExactInputSingleParams calldata p) external payable returns (uint256) {
+        lastTickSpacing = p.tickSpacing;
+        return _swap(p.tokenIn, p.tokenOut, p.amountIn, p.amountOutMinimum, p.recipient);
+    }
+}
+
+/// @notice Uniswap-V2-Router (BaseSwap)
+contract MockV2Router is MockDex {
+    function swapExactTokensForTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256
+    ) external returns (uint256[] memory amounts) {
+        amounts = new uint256[](2);
+        amounts[0] = amountIn;
+        amounts[1] = _swap(path[0], path[1], amountIn, amountOutMin, to);
+    }
+}
+
+/// @notice Curve-Pool: Tokens über Indizes, beide exchange-Varianten + exchange_underlying.
+///         Wie echte Curve-Pools: zieht vom Aufrufer ein und zahlt an den Aufrufer aus.
+contract MockCurvePool is MockDex {
+    address[] public coins;
+
+    constructor(address[] memory coins_) {
+        coins = coins_;
+    }
+
+    function exchange(int128 i, int128 j, uint256 dx, uint256 minDy) external returns (uint256) {
+        return _swap(coins[uint128(i)], coins[uint128(j)], dx, minDy, msg.sender);
+    }
+
+    function exchange(uint256 i, uint256 j, uint256 dx, uint256 minDy) external returns (uint256) {
+        return _swap(coins[i], coins[j], dx, minDy, msg.sender);
+    }
+
+    function exchange_underlying(int128 i, int128 j, uint256 dx, uint256 minDy) external returns (uint256) {
+        return _swap(coins[uint128(i)], coins[uint128(j)], dx, minDy, msg.sender);
+    }
+}
+
+/// @notice Balancer-V2-Vault: verleiht, ruft receiveFlashLoan auf, prüft danach den Bestand.
+contract MockBalancerVault {
+    uint256 public feeBps; // auf Base 0
+
+    function setFeeBps(uint256 bps) external {
+        feeBps = bps;
+    }
+
+    function flashLoan(
+        IFlashLoanRecipient recipient,
+        address[] calldata tokens,
+        uint256[] calldata amounts,
+        bytes calldata userData
+    ) external {
+        uint256[] memory fees = new uint256[](tokens.length);
+        uint256[] memory before = new uint256[](tokens.length);
+        for (uint256 k = 0; k < tokens.length; k++) {
+            before[k] = IERC20(tokens[k]).balanceOf(address(this));
+            fees[k] = (amounts[k] * feeBps) / 10_000;
+            IERC20(tokens[k]).transfer(address(recipient), amounts[k]);
+        }
+        recipient.receiveFlashLoan(tokens, amounts, fees, userData);
+        for (uint256 k = 0; k < tokens.length; k++) {
+            // Wie das Original: Geld muss zurück sein, sonst revert
+            require(IERC20(tokens[k]).balanceOf(address(this)) >= before[k] + fees[k], "BAL#602");
+        }
     }
 }

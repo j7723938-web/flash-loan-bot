@@ -39,3 +39,6 @@ logs/
 
 # Laufzeitdaten des Bots (DB, Pool-Cache)
 data/
+
+# Foundry-Deploy-Protokolle (enthalten Adressen/Transaktionen)
+broadcast/

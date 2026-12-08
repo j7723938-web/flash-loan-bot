@@ -215,9 +215,11 @@ def main() -> int:
         monitor = PriceMonitor(registry, settings)
         tri = TriangularScanner(PAIRS, settings.max_hops) if settings.enable_triangular else None
         calc = ProfitCalculator(w3, registry, settings)
-        log.info("Aave-Flash-Loan-Gebühr: %d bps | WETH ≈ %.2f $ | Gas-Schätzung: %s",
-                 calc.flash_premium_bps, registry.usd_price("WETH"),
-                 "eth_estimateGas" if calc.arb else f"Standardwert {settings.default_gas_units} (kein ARB_CONTRACT_ADDRESS)")
+        log.info("Flash-Loan-Gebühr: Aave %d bps, Balancer %s (FLASH_SOURCE=%s) | WETH ≈ %.2f $ | Gas-Schätzung: %s",
+                 calc.flash_premium_bps,
+                 f"{calc.balancer_fee_bps:g} bps" if calc.balancer_fee_bps is not None else "aus",
+                 settings.flash_source, registry.usd_price("WETH"),
+                 "eth_estimateGas" if calc.arb else "Gas-Modell pro DEX (kein ARB_CONTRACT_ADDRESS)")
 
         if settings.use_websocket and not args.once:
             ws = WsMonitor(settings.ws_url, registry.router_addresses(), settings.watch_pending)

@@ -113,6 +113,10 @@ def _ws_url() -> str:
     return "wss://base.publicnode.com"  # am 2026-12-08 getestet: newHeads ok
 
 
+# Balancer V2 Vault (Base Mainnet): Flash Loans mit 0 % Gebühr, aber wenig Liquidität
+BALANCER_VAULT = "0xBA12222222228d8Ba445958a75a0704d566BF2C8"
+
+
 # Base-Systemcontract: berechnet die L1-Datengebühr (Base postet Transaktionen auf Ethereum)
 GAS_PRICE_ORACLE = cs("0x420000000000000000000000000000000000000F")
 
@@ -218,12 +222,11 @@ class BotSettings:
     enable_triangular: bool = field(default_factory=lambda: os.getenv("ENABLE_TRIANGULAR", "true").strip().lower()
                                     in ("1", "true", "yes", "ja"))
     max_hops: int = field(default_factory=lambda: _env_int("MAX_HOPS", 3))
-    # Max. Gas-Einheiten pro Trade (Fork-Test: ~477 000 für einen Round-Trip)
-    max_gas_per_trade: int = field(default_factory=lambda: _env_int("MAX_GAS_PER_TRADE", 700_000))
-    # Fallback-Schätzung, wenn eth_estimateGas nicht möglich ist
-    default_gas_units: int = field(default_factory=lambda: _env_int("DEFAULT_GAS_UNITS", 480_000))
-    # Zusätzliches Gas je weiterem Swap (Dreieck = 3 Swaps statt 2)
-    gas_per_extra_hop: int = field(default_factory=lambda: _env_int("GAS_PER_EXTRA_HOP", 150_000))
+    # Max. Gas-Einheiten pro Trade. Fork-Tests: direkt ~530k, Dreieck mit Curve 4pool ~2,15 Mio.
+    # (Gas-Schätzung pro DEX: siehe HOP_GAS in route_encoder.py)
+    max_gas_per_trade: int = field(default_factory=lambda: _env_int("MAX_GAS_PER_TRADE", 3_000_000))
+    # Flash-Loan-Quelle: auto (Balancer 0 %, wenn der Vault genug hat, sonst Aave), aave, balancer
+    flash_source: str = field(default_factory=lambda: os.getenv("FLASH_SOURCE", "auto").strip().lower())
     # Max. Gas-Ausgaben pro Tag in ETH – darüber werden keine Trades mehr ausgelöst
     daily_gas_limit_eth: float = field(default_factory=lambda: _env_float("DAILY_GAS_LIMIT", 0.005))
     # Sekunden zwischen zwei Scans im Polling-Modus (= Fallback, wenn WebSocket getrennt)

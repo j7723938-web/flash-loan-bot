@@ -21,6 +21,17 @@ library BaseAddresses {
 
     address internal constant AERODROME_ROUTER = 0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43;
     address internal constant AERODROME_FACTORY = 0x420DD381b31aEf6683db6B902084cB0FFECe40Da;
+    address internal constant AERODROME_CL_ROUTER = 0xBE6D8f0d05cC4be24d5167a3eF062215bE6D18a5; // Slipstream
+
+    // v2: weitere DEXes (on-chain geprüft am 2026-12-08)
+    address internal constant PANCAKESWAP_V3_ROUTER = 0x1b81D678ffb9C0263b24A97847620C99d213eB14; // mit deadline
+    address internal constant SUSHISWAP_V3_ROUTER = 0xFB7eF66a7e61224DD6FcD0D7d9C3be5C8B049b9f; // mit deadline
+    address internal constant BASESWAP_ROUTER = 0x327Df1E6de05895d2ab08513aaDD9313Fe505d86; // Uniswap-V2-Fork
+    address internal constant CURVE_4POOL = 0xf6C5F01C7F3148891ad0e19DF78743D31E390D1f; // USDC/USDbC/axlUSDC/crvUSD
+    address internal constant CURVE_CBETH_WETH = 0x11C1fBd4b3De66bC0565779b35171a6CF3E71f59; // [WETH, cbETH]
+
+    // Balancer V2 Vault: Flash Loans mit 0 % Gebühr (gleiche Adresse auf vielen Chains)
+    address internal constant BALANCER_VAULT = 0xBA12222222228d8Ba445958a75a0704d566BF2C8;
 
     address internal constant WETH = 0x4200000000000000000000000000000000000006;
     address internal constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
