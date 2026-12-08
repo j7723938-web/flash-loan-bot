@@ -92,6 +92,16 @@ class DexRegistry:
         }
         path.write_text(json.dumps(data, indent=1))
 
+    def router_addresses(self) -> Dict[str, str]:
+        """Alle bekannten Router-Adressen der aktiven DEXes → DEX-Name (für den Pending-Tx-Filter)."""
+        out: Dict[str, str] = {}
+        for name, adapter in self.adapters.items():
+            for attr in ("ROUTER", "CL_ROUTER", "UNIVERSAL_ROUTER"):
+                addr = getattr(adapter, attr, None)
+                if addr:
+                    out[addr] = name
+        return out
+
     # ───────────── Pools ─────────────
 
     def pools(self, a: Token, b: Token) -> List[PoolInfo]:

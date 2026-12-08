@@ -36,6 +36,7 @@ from price_monitor import PriceMonitor  # noqa: E402
 from profit_calculator import ProfitCalculator  # noqa: E402
 from rpc import FailoverHTTPProvider  # noqa: E402
 from triangular import TriangularScanner  # noqa: E402
+from ws_monitor import WsMonitor, ws_host  # noqa: E402
 
 log = logging.getLogger("bot")
 
@@ -51,12 +52,19 @@ class Stats:
         self.best_spread = 0.0
         self.best_spread_desc = "-"
 
-    def report(self, best_seen: tuple) -> str:
+    def report(self, best_seen: tuple, ws: Optional[WsMonitor] = None) -> str:
         runtime = time.time() - self.started
+        ws_line = ""
+        if ws is not None:
+            pending = ("nicht verfügbar" if ws.pending_supported is False
+                       else f"{ws.pending_seen} gesehen, DEX-Swaps: {ws.dex_pending or 0}")
+            ws_line = (f"WebSocket: {ws.blocks_seen} Blöcke empfangen, {ws.reconnects} Neuverbindungen, "
+                       f"Pending-Tx: {pending}\n")
         best_val, best_desc = (self.best_spread, self.best_spread_desc) if self.opportunities else best_seen
         return (
             "\n══════════════ Statistik ══════════════\n"
             f"Laufzeit: {runtime:.0f}s, {self.scans} Scans, {self.errors} Fehler\n"
+            f"{ws_line}"
             f"{self.opportunities} Opportunities gefunden ({self.triangular} dreieckig), "
             f"{self.profitable} davon profitabel, "
             f"bester Spread: {best_val:.4f}%\n"
@@ -176,11 +184,15 @@ def main() -> int:
     # setzen wir nur ein Flag; die Schleife beendet sich nach dem aktuellen Schritt.
     stop = threading.Event()
 
+    ws: Optional[WsMonitor] = None
+
     def handle_signal(signum, _frame):
         if stop.is_set():  # zweites Ctrl+C → sofort hart beenden
             raise KeyboardInterrupt
         log.info("Signal %s empfangen – beende nach aktuellem Scan …", signal.Signals(signum).name)
         stop.set()
+        if ws is not None:
+            ws.stop()  # weckt eine Hauptschleife, die auf den nächsten Block wartet
 
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
@@ -207,7 +219,16 @@ def main() -> int:
                  calc.flash_premium_bps, registry.usd_price("WETH"),
                  "eth_estimateGas" if calc.arb else f"Standardwert {settings.default_gas_units} (kein ARB_CONTRACT_ADDRESS)")
 
+        if settings.use_websocket and not args.once:
+            ws = WsMonitor(settings.ws_url, registry.router_addresses(), settings.watch_pending)
+            ws.start()
+            log.info("Modus: WebSocket (%s) – Scan bei neuem Block, Fallback Polling alle %ss",
+                     ws_host(settings.ws_url), settings.polling_interval)
+        else:
+            log.info("Modus: Polling alle %ss", settings.polling_interval)
+
         while not stop.is_set():
+            scan_started = time.time()
             try:
                 scan_once(monitor, tri, calc, db, settings, stats, stop)
             except Exception as exc:  # z. B. RPC-Timeout – Bot soll weiterlaufen
@@ -215,13 +236,23 @@ def main() -> int:
                 log.error("Scan fehlgeschlagen: %s", exc)
             if args.once:
                 break
-            stop.wait(settings.polling_interval)  # schläft, wacht aber bei Ctrl+C sofort auf
+            if ws is None:
+                stop.wait(settings.polling_interval)  # schläft, wacht aber bei Ctrl+C sofort auf
+                continue
+            # Mindestabstand einhalten, dann auf den nächsten Block warten. Kamen während des
+            # Scans schon Blöcke, geht es sofort weiter (nur der neueste zählt).
+            stop.wait(max(0.0, settings.min_scan_interval - (time.time() - scan_started)))
+            if not stop.is_set() and not ws.wait_for_block(settings.polling_interval):
+                log.info("Kein Block per WebSocket seit %ss – Polling-Fallback (verbunden: %s)",
+                         settings.polling_interval, ws.connected)
     except Exception as exc:
         log.error("Start fehlgeschlagen: %s", exc)
         return 1
     finally:
         db.close()
-        print(stats.report(monitor.best_spread_seen if monitor else (0.0, "-")))
+        if ws is not None:
+            ws.stop()
+        print(stats.report(monitor.best_spread_seen if monitor else (0.0, "-"), ws))
         log.info("Bot beendet. Log: %s | DB: %s", settings.log_file, settings.db_path)
     return 0
 

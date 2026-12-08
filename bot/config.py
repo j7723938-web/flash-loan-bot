@@ -102,6 +102,17 @@ RPC_FALLBACKS: List[str] = [
     ).split(",") if u.strip()
 ]
 
+def _ws_url() -> str:
+    """WS_URL aus .env; sonst Alchemy (falls echter Key gesetzt), sonst publicnode (öffentlich)."""
+    url = os.getenv("WS_URL", "").strip()
+    if url:
+        return url
+    key = os.getenv("ALCHEMY_API_KEY", "").strip()
+    if key and "your_alchemy_api_key" not in key:
+        return f"wss://base-mainnet.g.alchemy.com/v2/{key}"
+    return "wss://base.publicnode.com"  # am 2026-12-08 getestet: newHeads ok
+
+
 # Base-Systemcontract: berechnet die L1-Datengebühr (Base postet Transaktionen auf Ethereum)
 GAS_PRICE_ORACLE = cs("0x420000000000000000000000000000000000000F")
 
@@ -215,8 +226,16 @@ class BotSettings:
     gas_per_extra_hop: int = field(default_factory=lambda: _env_int("GAS_PER_EXTRA_HOP", 150_000))
     # Max. Gas-Ausgaben pro Tag in ETH – darüber werden keine Trades mehr ausgelöst
     daily_gas_limit_eth: float = field(default_factory=lambda: _env_float("DAILY_GAS_LIMIT", 0.005))
-    # Sekunden zwischen zwei Scans
+    # Sekunden zwischen zwei Scans im Polling-Modus (= Fallback, wenn WebSocket getrennt)
     polling_interval: float = field(default_factory=lambda: _env_float("POLLING_INTERVAL", 10))
+    # WebSocket: neue Blöcke lösen Scans aus
+    use_websocket: bool = field(default_factory=lambda: os.getenv("USE_WEBSOCKET", "true").strip().lower()
+                                in ("1", "true", "yes", "ja"))
+    ws_url: str = field(default_factory=_ws_url, repr=False)  # repr=False: kann einen API-Key enthalten
+    watch_pending: bool = field(default_factory=lambda: os.getenv("WATCH_PENDING", "true").strip().lower()
+                                in ("1", "true", "yes", "ja"))
+    # Mindestabstand zwischen zwei Scans (schont den RPC; Base hat ~5 Blöcke/s)
+    min_scan_interval: float = field(default_factory=lambda: _env_float("MIN_SCAN_INTERVAL", 2))
     # Adresse des deployten FlashLoanArbitrage-Contracts (optional, für eth_estimateGas)
     arb_contract: Optional[str] = field(default_factory=lambda: os.getenv("ARB_CONTRACT_ADDRESS", "").strip() or None)
     # Welche DEXes abgefragt werden (Namen siehe ALL_DEXES)

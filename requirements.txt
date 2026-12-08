@@ -5,3 +5,4 @@
 web3>=6.0,<8          # Blockchain-Zugriff (RPC, Contracts, Transaktionen); getestet mit 7.16
 python-dotenv>=1.0    # Lädt Variablen aus der .env
 requests>=2.31        # HTTP-Aufrufe (Backup-Preis-Feeds)
+websockets>=12.0      # WebSocket-Monitoring neuer Blöcke (bot/ws_monitor.py); getestet mit 15.0
