@@ -1,12 +1,15 @@
 """Bot-Hauptschleife: Preise abfragen → Opportunities finden → Profit rechnen → loggen.
+Parallel dazu (v3): Liquidationen auf Aave V3 und Morpho Blue, siehe liquidation/engine.py.
 
 Start (aus dem Projekt-Root, venv aktiviert):
     python bot/main.py              # Endlosschleife, Ctrl+C beendet sauber
     python bot/main.py --once       # genau ein Scan (gut zum Testen)
     python bot/main.py --debug      # zusätzlich alle Preise im Log
+    python bot/main.py --liquidation-only   # ohne Arbitrage-Scanner (schont den RPC)
 
-⚠️ Dieser Bot handelt NICHT. Er liest nur Mainnet-Daten (kostenlos, ohne Risiko)
-   und protokolliert, was profitabel WÄRE.
+⚠️ Standardmäßig handelt dieser Bot NICHT, er protokolliert nur, was profitabel WÄRE.
+   Der Arbitrage-Teil sendet nie Transaktionen. Das Liquidations-Modul sendet nur, wenn
+   LIQUIDATION_DRY_RUN=false UND LIQUIDATION_CONTRACT_ADDRESS UND der Key des Owners gesetzt sind.
 """
 from __future__ import annotations
 
@@ -32,6 +35,7 @@ from web3 import Web3  # noqa: E402
 from config import PAIRS, RPC_FALLBACKS, TOKENS, BotSettings  # noqa: E402
 from database import Database, setup_logging  # noqa: E402
 from dex_registry import DexRegistry  # noqa: E402
+from liquidation.engine import LiquidationEngine  # noqa: E402
 from price_monitor import PriceMonitor  # noqa: E402
 from profit_calculator import ProfitCalculator  # noqa: E402
 from rpc import FailoverHTTPProvider  # noqa: E402
@@ -168,6 +172,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Flash-Loan-Arbitrage-Monitor für Base")
     parser.add_argument("--once", action="store_true", help="nur einen Scan ausführen")
     parser.add_argument("--debug", action="store_true", help="alle Preise loggen")
+    parser.add_argument("--liquidation-only", action="store_true", help="nur Liquidationen, keine Arbitrage")
     args = parser.parse_args()
 
     settings = BotSettings()
@@ -185,6 +190,8 @@ def main() -> int:
     stop = threading.Event()
 
     ws: Optional[WsMonitor] = None
+    engine: Optional[LiquidationEngine] = None
+    want_liquidation = settings.enable_liquidation or args.liquidation_only
 
     def handle_signal(signum, _frame):
         if stop.is_set():  # zweites Ctrl+C → sofort hart beenden
@@ -205,6 +212,18 @@ def main() -> int:
         if not settings.net.aerodrome_factory:
             raise RuntimeError(f"Preis-Monitoring nur auf Base Mainnet (NETWORK=mainnet) – {settings.net.name} "
                                "hat kaum DEX-Liquidität. Mainnet nur LESEN ist kostenlos und ungefährlich.")
+        if args.liquidation_only:
+            engine = LiquidationEngine(w3, settings, None, stop)
+            if args.once:
+                engine.run_once()
+                return 0
+            if settings.use_websocket:
+                ws = engine.ws = WsMonitor(settings.ws_url, {}, watch_pending=False)
+                ws.start()
+            engine.start()
+            while not stop.wait(1):
+                pass
+            return 0
         registry = DexRegistry(w3, settings)
         log.info("Aktive DEXes: %s – suche Pools (beim ersten Start über öffentlichen RPC ~2 min) …",
                  ", ".join(registry.adapters))
@@ -229,6 +248,10 @@ def main() -> int:
         else:
             log.info("Modus: Polling alle %ss", settings.polling_interval)
 
+        if want_liquidation and not args.once:
+            engine = LiquidationEngine(w3, settings, ws, stop)
+            engine.start()
+
         while not stop.is_set():
             scan_started = time.time()
             try:
@@ -252,8 +275,12 @@ def main() -> int:
         return 1
     finally:
         db.close()
+        stop.set()
         if ws is not None:
             ws.stop()
+        if engine is not None:
+            engine.join()
+            print(engine.report())
         print(stats.report(monitor.best_spread_seen if monitor else (0.0, "-"), ws))
         log.info("Bot beendet. Log: %s | DB: %s", settings.log_file, settings.db_path)
     return 0

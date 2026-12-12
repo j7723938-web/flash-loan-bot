@@ -33,6 +33,10 @@ library BaseAddresses {
     // Balancer V2 Vault: Flash Loans mit 0 % Gebühr (gleiche Adresse auf vielen Chains)
     address internal constant BALANCER_VAULT = 0xBA12222222228d8Ba445958a75a0704d566BF2C8;
 
+    // v3: Morpho Blue – Lending und zugleich Flash Loans mit 0 % Gebühr (on-chain geprüft am 2026-12-12)
+    address internal constant MORPHO_BLUE = 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb;
+    address internal constant CBBTC = 0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf;
+
     address internal constant WETH = 0x4200000000000000000000000000000000000006;
     address internal constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
     address internal constant USDBC = 0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA;

@@ -3,8 +3,10 @@
 Flash-Loan-Arbitrage über **7 DEXes** auf **Base L2** (Chain ID 8453, Testnet Base Sepolia 84532):
 Uniswap V3, Aerodrome (V2 + Slipstream), PancakeSwap V3, SushiSwap V3, BaseSwap, Curve, Maverick V2.
 
-> ⚠️ Lern- und Experimentierprojekt. Der Python-Bot handelt **nicht**, er beobachtet nur.
-> Keine echten Private Keys im Repository; Deployments nur auf Base Sepolia oder einem lokalen Fork.
+Dazu (v3) **Liquidationen auf Aave V3 und Morpho Blue**, ebenfalls per Flash Loan finanziert.
+
+> ⚠️ Lern- und Experimentierprojekt. Standardmäßig handelt der Bot **nicht**: Der Arbitrage-Teil beobachtet nur,
+> das Liquidations-Modul simuliert (`LIQUIDATION_DRY_RUN=true`). Keine echten Private Keys im Repository.
 
 ## Architektur
 
@@ -24,15 +26,34 @@ Uniswap V3, Aerodrome (V2 + Slipstream), PancakeSwap V3, SushiSwap V3, BaseSwap,
  main.py        Scan bei neuem Block ───┘
 ```
 
+### Liquidationen (v3)
+
+```
+ liq-scanner (alle 50 Blöcke)                        liq-watcher (alle 2 Blöcke)
+ ────────────────────────────                        ───────────────────────────
+ discovery   Borrow/Repay-Events → borrowers-Tabelle  1 Multicall: alle Oracle-Preise
+             (vorwärts + Historie rückwärts)          → nur Positionen prüfen, die dadurch unter
+ aave_v3     Health Factors rollierend auffrischen      HF 1 gefallen sein können (Morpho: lokal gerechnet)
+ morpho_blue HF < 1,5 → Watch-List                    → Kandidaten (Collateral × Schuld × Größe)
+ price_feed  liquide Swap-Pools aktualisieren         → beste Swap-Route + Flash-Quelle → Netto-Profit
+                                                      → executor: eth_call des echten Contract-Codes
+```
+
+`LiquidationExecutor.sol`: Flash Loan (Morpho 0 % / Balancer 0 % / Aave 0,05 %) → `liquidationCall` bzw.
+`Morpho.liquidate` → Collateral über freigeschaltete DEXes tauschen → zurückzahlen → Gewinn an den Owner,
+sonst revert. Zum Simulieren ist **kein Deployment nötig**: Der Bot blendet den Contract per State-Override ein.
+
 ## Struktur
 
 ```
-contracts/src/              FlashLoanArbitrage.sol (v2, Multi-Hop)
+contracts/src/              FlashLoanArbitrage.sol (v2, Multi-Hop), LiquidationExecutor.sol (v3)
 contracts/src/interfaces/   Uniswap V3 (Router02 + klassisch), Aerodrome, Slipstream, V2-Router, Curve, Balancer
 contracts/src/libraries/    ArbitrageLib (Approvals, Deadline, Profit), BaseAddresses (alle Adressen)
 contracts/test/             Unit-Tests (Mocks, alle DEX-Typen) + Mainnet-Fork-Tests
-contracts/script/           Deploy.s.sol (schaltet die Router der Chain frei)
+contracts/script/           Deploy.s.sol (schaltet die Router der Chain frei), DeployLiquidation.s.sol
 bot/                        Python-Bot (siehe Architektur), bot/dex_adapters/ = ein Adapter pro DEX
+bot/liquidation/            Liquidations-Modul
+tests/                      Python-Unit-Tests + live_simulation.py (Probe gegen Mainnet, sendet nichts)
 lib/                        forge-std, aave-v3-core, openzeppelin-contracts (git submodules)
 ```
 
@@ -53,7 +74,24 @@ source .venv/bin/activate
 python bot/main.py --once     # ein Scan
 python bot/main.py            # Dauerschleife (WebSocket), Ctrl+C beendet sauber
 python bot/main.py --debug    # mit allen Einzelpreisen
+python bot/main.py --liquidation-only [--once]   # nur Liquidationen (braucht einmal `forge build`)
+
+# Python-Tests
+python -m unittest discover tests
+python tests/live_simulation.py   # echte Positionen, künstlich gesenkter Oracle-Preis, nur eth_call
+
+# Ergebnisse ansehen
+sqlite3 -header -column data/bot.sqlite "SELECT timestamp, protocol, collateral_token, debt_token,
+  round(profit_usd,2) profit, status, note FROM liquidations ORDER BY id DESC LIMIT 20"
 ```
+
+### Liquidationen wirklich ausführen
+
+Bewusst drei getrennte Schritte, fehlt einer, wird weiter nur simuliert: `DeployLiquidation.s.sol` auf Mainnet
+ausführen, `LIQUIDATION_CONTRACT_ADDRESS` eintragen (PRIVATE_KEY = Owner, etwas ETH für Gas),
+`LIQUIDATION_DRY_RUN=false`. Jede Transaktion wird vorher simuliert und revertet on-chain, wenn der Gewinn unter
+Mindestprofit + Gas liegt. Reverts kosten trotzdem Gas; `DAILY_GAS_LIMIT` begrenzt das. Vorher im Dry-Run über
+mehrere volatile Tage prüfen, ob die simulierten Chancen real erreichbar gewesen wären.
 
 Daten landen in `data/bot.sqlite` (inkl. Tabelle `route_performance`), Pool-Cache in `data/pools.json`,
 Logs in `logs/bot.log` (alles git-ignoriert). Alle Einstellungen: siehe `.env.example`.
@@ -75,3 +113,17 @@ Logs in `logs/bot.log` (alles git-ignoriert). Alle Einstellungen: siehe `.env.ex
 - **Aerodrome und Balancer gibt es nicht auf Base Sepolia** → volle Tests nur per Mainnet-Fork.
 - **Aave verleiht auf Base kein DAI** → bei DAI-Paaren ist das andere Token das Flash-Loan-Asset.
 - **Öffentliche RPCs** limitieren stark (HTTP 429) → der Bot wechselt automatisch zwischen mehreren Endpunkten.
+
+### Liquidationen (gemessen, Stand 2026-12-12)
+
+- **Sie kommen in Schüben.** In 30 Tagen gab es auf Base 4 340 Aave- und 36 479 Morpho-Liquidationen, davon 90 % bzw.
+  75 % an nur drei Tagen. An ruhigen Tagen sind es oft nur eine Handvoll.
+- **Es gibt Konkurrenz:** 154 Liquidatoren bei Aave, 521 bei Morpho; die Top 5 holen je ~70 % des Volumens.
+- **Tempo:** Bei 150 zufälligen Aave-Liquidationen mit WETH-Collateral lag das letzte Oracle-Update im Median 18 Blöcke
+  (3,6 s) zurück, nur 2 waren im selben Block. Sekunden zählen also, Mikrosekunden eher nicht.
+- **Bonus ist nicht gleich Gewinn:** Aave behält 10 % des Bonus. Im E-Mode beträgt er oft nur 1–2 % statt 5–10 %.
+- **Morpho ist die beste Flash-Loan-Quelle:** 0 % Gebühr, ~88 700 WETH und ~226 Mio. USDC verfügbar.
+- **Aaves Regeln (seit v3.3):** max. 50 % der Gesamtschuld, außer HF ≤ 0,95 oder Collateral/Schuld < 2 000 $; bei
+  Teil-Liquidation müssen auf beiden Seiten ≥ 1 000 $ übrig bleiben (`MustNotLeaveDust`).
+- **Öffentliche RPCs liefern nur ~31 Tage Event-Historie.** Borrower ohne Aktivität seitdem fehlen. Mit einem
+  Archiv-RPC `BORROWER_LOOKBACK_BLOCKS=0` setzen.

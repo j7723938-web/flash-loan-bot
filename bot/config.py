@@ -32,6 +32,16 @@ def _env_int(name: str, default: int) -> int:
     return int(raw) if raw else default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    return raw in ("1", "true", "yes", "ja") if raw else default
+
+
+def _env_addr(name: str, default: Optional[str] = None) -> Optional[str]:
+    raw = os.getenv(name, "").strip()
+    return Web3.to_checksum_address(raw.lower()) if raw else default
+
+
 def _rpc_url(env_name: str, public_fallback: str) -> Tuple[str, bool]:
     """Gibt (url, ist_öffentlicher_fallback) zurück.
 
@@ -117,6 +127,13 @@ def _ws_url() -> str:
 BALANCER_VAULT = "0xBA12222222228d8Ba445958a75a0704d566BF2C8"
 
 
+# Morpho Blue (Base Mainnet): Lending-Protokoll UND Flash Loans mit 0 % Gebühr.
+# Offizielle Adresse, on-chain geprüft am 2026-12-12 (owner(), idToMarketParams(), Codegröße).
+MORPHO_BLUE = cs("0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb")
+
+LENDING_PROTOCOLS = ("aave_v3", "morpho_blue")
+
+
 # Base-Systemcontract: berechnet die L1-Datengebühr (Base postet Transaktionen auf Ethereum)
 GAS_PRICE_ORACLE = cs("0x420000000000000000000000000000000000000F")
 
@@ -145,6 +162,30 @@ TOKENS: Dict[str, Token] = {
     "DEGEN": Token("DEGEN", cs("0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed"), 18, False, 5_000),
     "BRETT": Token("BRETT", cs("0x532f27101965dd16442E59d40670FaF5eBB142E4"), 18, False, 200),
     "TOSHI": Token("TOSHI", cs("0xAC1Bd2486aAf3B5C0fc3Fd868558b082a531B2B4"), 18, False, 50_000),
+    # v3: Collateral-/Schuld-Tokens der Lending-Protokolle (Aave getReservesList(), geprüft 2026-12-12).
+    # Sie stehen in keinem Paar aus PAIRS → der Arbitrage-Scanner ist davon unberührt.
+    "wstETH": Token("wstETH", cs("0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452"), 18, False, 0.01),
+    "weETH": Token("weETH", cs("0x04C0599Ae5A44757c0af6F9eC3b93da8976c150A"), 18, False, 0.01),
+    "cbBTC": Token("cbBTC", cs("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf"), 8, False, 0.0005),
+    "ezETH": Token("ezETH", cs("0x2416092f143378750bb29b79eD961ab195CcEea5"), 18, False, 0.01),
+    "wrsETH": Token("wrsETH", cs("0xEDfa23602D0EC14714057867A78d01e94176BEA0"), 18, False, 0.01),
+    "LBTC": Token("LBTC", cs("0xecAc9C5F704e954931349Da37F60E39f515c11c1"), 8, False, 0.0005),
+    "tBTC": Token("tBTC", cs("0x236aa50979D5f3De3Bd1Eeb40E81137F22ab794b"), 18, False, 0.0005),
+    "EURC": Token("EURC", cs("0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42"), 6, False, 10),
+    "GHO": Token("GHO", cs("0x6Bb7a212910682DCFdbd5BCBb3e28FB4E8da10Ee"), 18, True, 10),
+    "AAVE": Token("AAVE", cs("0x63706e401c06ac8513145b7687A14804d17f814b"), 18, False, 0.1),
+    "rETH": Token("rETH", cs("0xB6fe221Fe9EeF5aBa221c348bA20A1Bf5e73624c"), 18, False, 0.01),
+    # Collaterals der größten Morpho-Markets (Adressen aus idToMarketParams(), Symbol/Dezimalen geprüft)
+    "cbXRP": Token("cbXRP", cs("0xcb585250f852C6c6bf90434AB21A00f02833a4af"), 6, False, 10),
+    "SOL": Token("SOL", cs("0x311935Cd80B76769bF2ecC9D8Ab7635b2139cf82"), 9, False, 0.1),
+    "JitoSOL": Token("JitoSOL", cs("0x97bE14Dd8f994A5364573BC035D85309E7CB34de"), 9, False, 0.1),
+    "cbZEC": Token("cbZEC", cs("0xB2000000000000000000008501b13360000cb2EC"), 8, False, 0.05),
+    "cbDOGE": Token("cbDOGE", cs("0xcbD06E5A2B0C65597161de254AA074E489dEb510"), 8, False, 100),
+    "cbADA": Token("cbADA", cs("0xcbADA732173e39521CDBE8bf59a6Dc85A9fc7b8c"), 6, False, 20),
+    "cbHYPE": Token("cbHYPE", cs("0xB200000000000000000000451d033a5000cb479e"), 18, False, 0.5),
+    "cbLTC": Token("cbLTC", cs("0xcb17C9Db87B595717C857a08468793f5bAb6445F"), 8, False, 0.1),
+    "VVV": Token("VVV", cs("0xacfE6019Ed1A7Dc6f7B508C02d1b04ec88cC21bf"), 18, False, 5),
+    "PAXG": Token("PAXG", cs("0xe904AEA5E1b110c9174728fA2efFc8aeD19E98Ef"), 18, False, 0.005),
 }
 
 # Welche Tokens Aave auf Base per Flash Loan verleiht (on-chain: pool.getReservesList()).
@@ -160,6 +201,26 @@ USD_PRICE_REF: Dict[str, str] = {
     "DEGEN": "WETH",
     "BRETT": "WETH",
     "TOSHI": "WETH",
+    "wstETH": "WETH",
+    "weETH": "WETH",
+    "ezETH": "WETH",
+    "wrsETH": "WETH",
+    "rETH": "WETH",
+    "cbBTC": "USDC",
+    "LBTC": "cbBTC",
+    "tBTC": "cbBTC",
+    "EURC": "USDC",
+    "AAVE": "WETH",
+    "cbXRP": "USDC",
+    "SOL": "USDC",
+    "JitoSOL": "SOL",
+    "cbZEC": "USDC",
+    "cbDOGE": "USDC",
+    "cbADA": "USDC",
+    "cbHYPE": "USDC",
+    "cbLTC": "USDC",
+    "VVV": "WETH",
+    "PAXG": "USDC",
 }
 
 
@@ -252,6 +313,31 @@ class BotSettings:
     probe_size_usd: float = field(default_factory=lambda: _env_float("PROBE_SIZE_USD", 25))
     # Wie viele der besten Routen pro Scan genau (mit Quotes bei voller Größe) gerechnet werden
     max_opps_per_scan: int = field(default_factory=lambda: _env_int("MAX_OPPS_PER_SCAN", 10))
+    # ── v3: Liquidationen (Aave V3, Morpho Blue) ──
+    enable_liquidation: bool = field(default_factory=lambda: _env_bool("ENABLE_LIQUIDATION", True))
+    liquidation_protocols: Tuple[str, ...] = field(default_factory=lambda: tuple(
+        p.strip() for p in os.getenv("LIQUIDATION_PROTOCOLS", ",".join(LENDING_PROTOCOLS)).split(",") if p.strip()))
+    min_liquidation_profit_usd: float = field(default_factory=lambda: _env_float("MIN_LIQUIDATION_PROFIT_USD", 0.5))
+    max_liquidation_gas: int = field(default_factory=lambda: _env_int("MAX_LIQUIDATION_GAS", 5_000_000))
+    # Alle X Blöcke: neue Borrower suchen + ein Stück der übrigen Borrower prüfen (50 Blöcke = 10 s)
+    borrower_scan_interval: int = field(default_factory=lambda: _env_int("BORROWER_SCAN_INTERVAL", 50))
+    # Alle X Blöcke: Watch-List prüfen (Base: 0,2 s pro Block)
+    health_check_interval: int = field(default_factory=lambda: _env_int("HEALTH_CHECK_INTERVAL", 2))
+    health_watch_threshold: float = field(default_factory=lambda: _env_float("HEALTH_WATCH_THRESHOLD", 1.5))
+    # Borrower mit weniger Schulden lohnen sich nie → nur selten prüfen
+    min_borrower_debt_usd: float = field(default_factory=lambda: _env_float("MIN_BORROWER_DEBT_USD", 25))
+    # Wie viele Borrower außerhalb der Watch-List pro BORROWER_SCAN_INTERVAL geprüft werden (rollierend)
+    health_scan_batch: int = field(default_factory=lambda: _env_int("HEALTH_SCAN_BATCH", 400))
+    # Wie viele Blöcke rückwärts nach Borrowern gesucht wird (0 = bis zum Deployment; braucht Archiv-RPC)
+    borrower_lookback_blocks: int = field(default_factory=lambda: _env_int("BORROWER_LOOKBACK_BLOCKS", 13_000_000))
+    # True = nur simulieren. Auf False wird erst gesendet, wenn zusätzlich LIQUIDATION_CONTRACT_ADDRESS
+    # und PRIVATE_KEY (= Owner) gesetzt sind.
+    liquidation_dry_run: bool = field(default_factory=lambda: _env_bool("LIQUIDATION_DRY_RUN", True))
+    liquidation_contract: Optional[str] = field(default_factory=lambda: _env_addr("LIQUIDATION_CONTRACT_ADDRESS"))
+    # Aave-Adressen kommen normalerweise on-chain vom AddressesProvider; hier nur zum Überschreiben
+    aave_data_provider: Optional[str] = field(default_factory=lambda: _env_addr("AAVE_V3_DATA_PROVIDER"))
+    aave_oracle: Optional[str] = field(default_factory=lambda: _env_addr("AAVE_V3_ORACLE"))
+    morpho_address: str = field(default_factory=lambda: _env_addr("MORPHO_BLUE_ADDRESS", MORPHO_BLUE))
     pool_cache_path: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "pools.json")
     db_path: Path = field(default_factory=lambda: PROJECT_ROOT / os.getenv("DB_PATH", "data/bot.sqlite"))
     log_file: Path = field(default_factory=lambda: PROJECT_ROOT / os.getenv("LOG_FILE", "logs/bot.log"))

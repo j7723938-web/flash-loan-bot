@@ -13,6 +13,7 @@ import {IAerodromeRouter} from "../../src/interfaces/IAerodromeRouter.sol";
 import {ISwapRouterV3} from "../../src/interfaces/ISwapRouterV3.sol";
 import {ISlipstreamRouter} from "../../src/interfaces/ISlipstreamRouter.sol";
 import {IFlashLoanRecipient} from "../../src/interfaces/IBalancerVault.sol";
+import {IMorphoFlashLoanCallback, MarketParams} from "../../src/interfaces/IMorpho.sol";
 
 /// @notice ERC20-Token, den jeder beliebig "drucken" kann (nur für Tests!).
 contract MockERC20 is ERC20 {
@@ -182,5 +183,53 @@ contract MockBalancerVault {
             // Wie das Original: Geld muss zurück sein, sonst revert
             require(IERC20(tokens[k]).balanceOf(address(this)) >= before[k] + fees[k], "BAL#602");
         }
+    }
+}
+
+/// @notice Aave-Pool mit liquidationCall. `seizeRate` (1e18-skaliert) = Collateral-Einheiten pro
+///         Schuld-Einheit inkl. Bonus; `maxDebt` = was Aave höchstens annimmt (Close Factor).
+contract MockLendingPool is MockAavePool {
+    uint256 public seizeRate;
+    uint256 public maxDebt = type(uint256).max;
+
+    function configure(uint256 seizeRate_, uint256 maxDebt_) external {
+        seizeRate = seizeRate_;
+        maxDebt = maxDebt_;
+    }
+
+    function liquidationCall(address collateral, address debt, address, uint256 debtToCover, bool receiveAToken)
+        external
+    {
+        require(!receiveAToken, "MockPool: aToken");
+        uint256 repay = debtToCover < maxDebt ? debtToCover : maxDebt;
+        IERC20(debt).transferFrom(msg.sender, address(this), repay);
+        MockERC20(collateral).mint(msg.sender, (repay * seizeRate) / 1e18);
+    }
+}
+
+/// @notice Morpho Blue: Flash Loan (0 %) und liquidate. 1 repaidShare = 1 Asset, seizedAssets über `seizeRate`.
+contract MockMorpho {
+    uint256 public seizeRate;
+
+    function configure(uint256 seizeRate_) external {
+        seizeRate = seizeRate_;
+    }
+
+    function flashLoan(address token, uint256 assets, bytes calldata data) external {
+        IERC20(token).transfer(msg.sender, assets);
+        IMorphoFlashLoanCallback(msg.sender).onMorphoFlashLoan(assets, data);
+        IERC20(token).transferFrom(msg.sender, address(this), assets);
+    }
+
+    function liquidate(MarketParams memory m, address, uint256 seized, uint256 shares, bytes memory)
+        external
+        returns (uint256, uint256)
+    {
+        require((seized == 0) != (shares == 0), "inconsistent input");
+        uint256 repaid = shares > 0 ? shares : (seized * 1e18) / seizeRate;
+        if (seized == 0) seized = (shares * seizeRate) / 1e18;
+        MockERC20(m.collateralToken).mint(msg.sender, seized);
+        IERC20(m.loanToken).transferFrom(msg.sender, address(this), repaid);
+        return (seized, repaid);
     }
 }

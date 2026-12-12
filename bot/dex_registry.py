@@ -237,6 +237,10 @@ class DexRegistry:
         self._usd[symbol] = (price, time.time())
         return price
 
+    def set_usd_price(self, symbol: str, price: float) -> None:
+        """Preis aus anderer Quelle (z. B. Aave-Oracle) übernehmen – spart die Pool-Quotes."""
+        self._usd[symbol] = (price, time.time())
+
     def usd_price_or_none(self, symbol: str) -> Optional[float]:
         try:
             return self.usd_price(symbol)

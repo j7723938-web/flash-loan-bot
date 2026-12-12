@@ -11,7 +11,7 @@ import sqlite3
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Dict, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS opportunities (
@@ -61,6 +61,60 @@ CREATE TABLE IF NOT EXISTS daily_summary (
     total_gas_spent   REAL    NOT NULL DEFAULT 0,  -- in ETH
     total_profit      REAL    NOT NULL DEFAULT 0   -- in USD
 );
+
+-- ───────────── v3: Liquidationen ─────────────
+
+-- Eine Zeile pro Schuldposition. Dieselbe Adresse kann bei Aave UND in mehreren Morpho-Markets
+-- Schulden haben → zusammengesetzter Schlüssel (market_id = '' bei Aave).
+CREATE TABLE IF NOT EXISTS borrowers (
+    address              TEXT NOT NULL,
+    protocol             TEXT NOT NULL,          -- 'aave_v3' / 'morpho_blue'
+    market_id            TEXT NOT NULL DEFAULT '',
+    health_factor        REAL,                   -- NULL = noch nie geprüft oder keine Schulden
+    total_collateral_usd REAL,
+    total_debt_usd       REAL,
+    last_checked         TEXT,
+    watch_priority       TEXT NOT NULL DEFAULT 'normal',  -- 'high' = Watch-List
+    PRIMARY KEY (address, protocol, market_id)
+);
+
+CREATE TABLE IF NOT EXISTS liquidations (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp            TEXT NOT NULL,
+    protocol             TEXT NOT NULL,
+    borrower             TEXT NOT NULL,
+    market_id            TEXT NOT NULL DEFAULT '',
+    collateral_token     TEXT,
+    debt_token           TEXT,
+    debt_repaid          REAL,                   -- in ganzen Tokens
+    collateral_received  REAL,
+    profit_usd           REAL,                   -- netto, nach Flash-Gebühr und Gas
+    gas_cost_usd         REAL,
+    flash_source         TEXT,                   -- 'aave' / 'balancer' / 'morpho'
+    tx_hash              TEXT,
+    status               TEXT,                   -- 'simulated', 'sim_reverted', 'success', 'reverted', 'pending'
+    health_factor_before REAL,
+    health_factor_after  REAL,
+    note                 TEXT                    -- z. B. Revert-Grund
+);
+CREATE INDEX IF NOT EXISTS idx_liq_time ON liquidations(timestamp);
+
+CREATE TABLE IF NOT EXISTS monitored_positions (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    protocol             TEXT NOT NULL,
+    borrower             TEXT NOT NULL,
+    market_id            TEXT NOT NULL DEFAULT '',
+    health_factor        REAL,
+    potential_profit_usd REAL,                   -- NULL = keine handelbare Route
+    checked_at           TEXT NOT NULL,
+    liquidatable         INTEGER NOT NULL DEFAULT 0
+);
+
+-- Fortschritt der Event-Suche, damit ein Neustart dort weitermacht
+CREATE TABLE IF NOT EXISTS scan_state (
+    key   TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
 """
 
 
@@ -83,7 +137,8 @@ def _now() -> datetime:
 class Database:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(path))
+        # timeout: Arbitrage- und Liquidations-Thread schreiben über getrennte Verbindungen
+        self.conn = sqlite3.connect(str(path), timeout=30)
         self.conn.row_factory = sqlite3.Row  # Zeilen wie Dicts ansprechbar: row["spread_pct"]
         self.conn.executescript(SCHEMA)
         self._migrate()
@@ -186,6 +241,66 @@ class Database:
                      total_profit      = total_profit + excluded.total_profit""",
                 (now.date().isoformat(), int(success), gas_cost_eth, net_profit if success else 0.0),
             )
+
+    # ───────────── v3: Liquidationen ─────────────
+
+    def add_borrowers(self, keys: Iterable[Tuple[str, str, str]]) -> None:
+        """keys = (protocol, address, market_id); bereits bekannte werden ignoriert."""
+        with self.conn:
+            self.conn.executemany("INSERT OR IGNORE INTO borrowers (protocol, address, market_id) VALUES (?,?,?)",
+                                  list(keys))
+
+    def update_borrowers(self, rows: Iterable[Tuple[Optional[float], float, float, str, str, str, str]]) -> None:
+        """rows = (hf, collateral_usd, debt_usd, priority, protocol, address, market_id)"""
+        now = _now().isoformat()
+        with self.conn:
+            self.conn.executemany(
+                "UPDATE borrowers SET health_factor=?, total_collateral_usd=?, total_debt_usd=?, "
+                "watch_priority=?, last_checked=? WHERE protocol=? AND address=? AND market_id=?",
+                [(hf, coll, debt, prio, now, proto, addr, mid) for hf, coll, debt, prio, proto, addr, mid in rows])
+
+    def load_borrowers(self, protocol: str) -> List[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM borrowers WHERE protocol = ?", (protocol,)).fetchall()
+
+    def get_state(self, key: str) -> Optional[int]:
+        row = self.conn.execute("SELECT value FROM scan_state WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def set_state(self, key: str, value: int) -> None:
+        with self.conn:
+            self.conn.execute("INSERT INTO scan_state (key, value) VALUES (?,?) "
+                              "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+
+    def log_monitored(self, protocol: str, borrower: str, market_id: str, health_factor: float,
+                      potential_profit_usd: Optional[float], liquidatable: bool) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO monitored_positions (protocol, borrower, market_id, health_factor, "
+                "potential_profit_usd, checked_at, liquidatable) VALUES (?,?,?,?,?,?,?)",
+                (protocol, borrower, market_id, health_factor, potential_profit_usd, _now().isoformat(),
+                 int(liquidatable)))
+
+    _LIQ_COLUMNS = ("protocol", "borrower", "market_id", "collateral_token", "debt_token", "debt_repaid",
+                    "collateral_received", "profit_usd", "gas_cost_usd", "flash_source", "tx_hash", "status",
+                    "health_factor_before", "health_factor_after", "note")
+
+    def log_liquidation(self, **values) -> int:
+        """Neue Zeile in liquidations; gibt die id zurück (für spätere Updates)."""
+        cols = [c for c in self._LIQ_COLUMNS if c in values]
+        if len(cols) != len(values):
+            raise ValueError(f"Unbekannte Spalten: {set(values) - set(cols)}")
+        with self.conn:
+            cur = self.conn.execute(
+                f"INSERT INTO liquidations (timestamp, {', '.join(cols)}) VALUES (?{',?' * len(cols)})",
+                (_now().isoformat(), *(values[c] for c in cols)))
+        return int(cur.lastrowid)
+
+    def update_liquidation(self, row_id: int, **values) -> None:
+        if set(values) - set(self._LIQ_COLUMNS):
+            raise ValueError(f"Unbekannte Spalten: {set(values) - set(self._LIQ_COLUMNS)}")
+        with self.conn:
+            self.conn.execute(f"UPDATE liquidations SET {', '.join(c + '=?' for c in values)} WHERE id=?",
+                              (*values.values(), row_id))
 
     # ───────────── Lesen ─────────────
 

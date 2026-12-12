@@ -55,6 +55,7 @@ class WsMonitor(threading.Thread):
         self.routers = {a.lower(): name for a, name in routers.items()}
         self.watch_pending = watch_pending
         self._new_block = threading.Event()
+        self._block_cond = threading.Condition()  # für weitere Zuhörer (Liquidations-Thread)
         self._stop = threading.Event()
         self.latest_block: Optional[int] = None
         self.connected = False
@@ -73,9 +74,22 @@ class WsMonitor(threading.Thread):
         self._new_block.clear()
         return got
 
+    def wait_for_block_after(self, block: int, timeout: float) -> Optional[int]:
+        """Wartet, bis ein Block > `block` bekannt ist, und gibt dessen Nummer zurück (None = Timeout).
+
+        Anders als wait_for_block() verbraucht das kein gemeinsames Signal – beliebig viele Threads
+        können gleichzeitig warten, ohne sich gegenseitig Blöcke wegzunehmen.
+        """
+        with self._block_cond:
+            ok = self._block_cond.wait_for(
+                lambda: self._stop.is_set() or (self.latest_block or 0) > block, timeout)
+            return self.latest_block if ok and not self._stop.is_set() else None
+
     def stop(self) -> None:
         self._stop.set()
         self._new_block.set()  # wartende Hauptschleife aufwecken
+        with self._block_cond:
+            self._block_cond.notify_all()
 
     # ───────────── Thread / asyncio ─────────────
 
@@ -150,6 +164,8 @@ class WsMonitor(threading.Thread):
                     self.latest_block = int(result["number"], 16)
                     self.blocks_seen += 1
                     self._new_block.set()
+                    with self._block_cond:
+                        self._block_cond.notify_all()
                 elif kind == "pending":
                     self.pending_seen += 1
                     # Rate-Limit für Nachladen der Tx-Details

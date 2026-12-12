@@ -190,3 +190,104 @@ MAVERICK_QUOTER = [
         [("amountIn", "uint256"), ("amountOut", "uint256"), ("gasEstimate", "uint256")],
         mutability="nonpayable"),
 ]
+
+
+# ───────────── Erweiterung v3: Lending (Aave V3, Morpho Blue) ─────────────
+
+AAVE_ADDRESSES_PROVIDER = [
+    _fn("getPool", [], [("", "address")]),
+    _fn("getPoolDataProvider", [], [("", "address")]),
+    _fn("getPriceOracle", [], [("", "address")]),
+]
+
+AAVE_POOL_LENDING = [
+    _fn("getUserAccountData", [("user", "address")],
+        [("totalCollateralBase", "uint256"), ("totalDebtBase", "uint256"), ("availableBorrowsBase", "uint256"),
+         ("currentLiquidationThreshold", "uint256"), ("ltv", "uint256"), ("healthFactor", "uint256")]),
+    _fn("getReservesList", [], [("", "address[]")]),
+    _fn("getUserEMode", [("user", "address")], [("", "uint256")]),
+    _fn("getEModeCategoryCollateralConfig", [("id", "uint8")],
+        [("ltv", "uint16"), ("liquidationThreshold", "uint16"), ("liquidationBonus", "uint16")]),
+    _fn("getEModeCategoryCollateralBitmap", [("id", "uint8")], [("", "uint128")]),
+]
+
+AAVE_DATA_PROVIDER = [
+    _fn("getReserveConfigurationData", [("asset", "address")],
+        [("decimals", "uint256"), ("ltv", "uint256"), ("liquidationThreshold", "uint256"),
+         ("liquidationBonus", "uint256"), ("reserveFactor", "uint256"), ("usageAsCollateralEnabled", "bool"),
+         ("borrowingEnabled", "bool"), ("stableBorrowRateEnabled", "bool"), ("isActive", "bool"),
+         ("isFrozen", "bool")]),
+    _fn("getLiquidationProtocolFee", [("asset", "address")], [("", "uint256")]),
+    _fn("getUserReserveData", [("asset", "address"), ("user", "address")],
+        [("currentATokenBalance", "uint256"), ("currentStableDebt", "uint256"), ("currentVariableDebt", "uint256"),
+         ("principalStableDebt", "uint256"), ("scaledVariableDebt", "uint256"), ("stableBorrowRate", "uint256"),
+         ("liquidityRate", "uint256"), ("stableRateLastUpdated", "uint40"), ("usageAsCollateralEnabled", "bool")]),
+]
+
+AAVE_ORACLE = [
+    _fn("getAssetPrice", [("asset", "address")], [("", "uint256")]),  # 8 Dezimalstellen, USD
+]
+
+MARKET_PARAMS_TYPES = ["address", "address", "address", "address", "uint256"]  # loan, collateral, oracle, irm, lltv
+_MARKET_PARAMS = [
+    {"name": "loanToken", "type": "address"},
+    {"name": "collateralToken", "type": "address"},
+    {"name": "oracle", "type": "address"},
+    {"name": "irm", "type": "address"},
+    {"name": "lltv", "type": "uint256"},
+]
+MORPHO_MARKET_TYPES = ["uint128"] * 6
+MORPHO_BLUE = [
+    _fn("idToMarketParams", [("id", "bytes32")], [(c["name"], c["type"]) for c in _MARKET_PARAMS]),
+    _fn("market", [("id", "bytes32")],
+        [("totalSupplyAssets", "uint128"), ("totalSupplyShares", "uint128"), ("totalBorrowAssets", "uint128"),
+         ("totalBorrowShares", "uint128"), ("lastUpdate", "uint128"), ("fee", "uint128")]),
+    _fn("position", [("id", "bytes32"), ("user", "address")],
+        [("supplyShares", "uint256"), ("borrowShares", "uint128"), ("collateral", "uint128")]),
+]
+MORPHO_ORACLE = [_fn("price", [], [("", "uint256")])]
+MORPHO_IRM = [{
+    "type": "function", "name": "borrowRateView", "stateMutability": "view",
+    "inputs": [
+        {"name": "marketParams", "type": "tuple", "components": _MARKET_PARAMS},
+        {"name": "market", "type": "tuple", "components": [
+            {"name": n, "type": "uint128"} for n in
+            ("totalSupplyAssets", "totalSupplyShares", "totalBorrowAssets", "totalBorrowShares",
+             "lastUpdate", "fee")]},
+    ],
+    "outputs": [{"name": "", "type": "uint256"}],  # Zins pro Sekunde, 1e18-skaliert
+}]
+
+# LiquidationExecutor: liquidationData = abi.encode(LiquidationParams)
+HOP_TUPLE = "(uint8,address,address,address,uint24,int24,bool,address,int128,int128,uint256)"
+LIQUIDATION_PARAMS_TYPE = ("(address,address,(address,address,address,address,uint256),uint256,uint256,"
+                           + HOP_TUPLE + "[],uint256,uint256)")
+LIQUIDATION_EXECUTOR = [
+    {
+        "type": "function", "name": "executeLiquidation", "stateMutability": "nonpayable",
+        "inputs": [
+            {"name": "liquidationType", "type": "uint8"},  # 0 = Aave V3, 1 = Morpho Blue
+            {"name": "flashLoanToken", "type": "address"},
+            {"name": "flashLoanAmount", "type": "uint256"},
+            {"name": "flashSource", "type": "uint8"},  # 0 = Aave, 1 = Balancer, 2 = Morpho
+            {"name": "liquidationData", "type": "bytes"},
+        ],
+        "outputs": [{"name": "profit", "type": "uint256"}, {"name": "debtRepaid", "type": "uint256"},
+                    {"name": "collateralReceived", "type": "uint256"}],
+    },
+    _fn("owner", [], [("", "address")]),
+    _fn("allowedTarget", [("target", "address")], [("", "bool")]),
+    {
+        "type": "event", "name": "LiquidationExecuted", "anonymous": False,
+        "inputs": [
+            {"name": "liquidationType", "type": "uint8", "indexed": True},
+            {"name": "borrower", "type": "address", "indexed": True},
+            {"name": "collateralToken", "type": "address", "indexed": True},
+            {"name": "debtToken", "type": "address", "indexed": False},
+            {"name": "source", "type": "uint8", "indexed": False},
+            {"name": "debtRepaid", "type": "uint256", "indexed": False},
+            {"name": "collateralReceived", "type": "uint256", "indexed": False},
+            {"name": "profit", "type": "uint256", "indexed": False},
+        ],
+    },
+]
